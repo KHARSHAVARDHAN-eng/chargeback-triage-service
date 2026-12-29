@@ -1,0 +1,282 @@
+"""Lightweight FastAPI real-time pre-authorization scoring API (/health, /score)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from src.data import (
+    ID_COLUMN,
+    PRE_AUTH_FEATURE_COLUMNS,
+    SHIPPING_COST_COLUMN,
+    DatasetMetadata,
+    chronological_split,
+    detect_leakage_columns,
+    generate_synthetic_transactions,
+)
+from src.explain import FraudShapExplainer
+from src.triage import (
+    CalibratedRiskModel,
+    CostConfig,
+    route_transactions,
+    train_and_calibrate_models,
+)
+
+
+class ScoreRequest(BaseModel):
+    """Strict pre-authorization scoring payload; rejects post-auth leakage & extra fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: str = Field(default="TX-LIVE-000001", min_length=1)
+    tx_amount: float = Field(..., ge=0.0)
+    tx_hour: int = Field(..., ge=0, le=23)
+    account_age_days: float = Field(..., ge=0.0)
+    velocity_1h: float = Field(..., ge=0.0)
+    velocity_24h: float = Field(..., ge=0.0)
+    avg_amount_30d: float = Field(..., ge=0.0)
+    amount_vs_avg_ratio: float = Field(..., ge=0.0)
+    shipping_billing_mismatch: Literal[0, 1]
+    device_reuse_count: float = Field(..., ge=0.0)
+    is_digital_goods: Literal[0, 1]
+    prior_chargebacks: float = Field(..., ge=0.0)
+    country_risk_score: float = Field(..., ge=0.0, le=1.0)
+    estimated_margin: float = Field(..., ge=0.0)
+    estimated_ltv_loss: float = Field(..., ge=0.0)
+    shipping_cost: float = Field(default=0.0, ge=0.0)
+
+    # Optional per-request asymmetric cost parameter overrides
+    chargeback_fee: float | None = Field(default=None, ge=0.0)
+    review_cost: float | None = Field(default=None, ge=0.0)
+    review_accuracy: float | None = Field(default=None, gt=0.5, le=1.0)
+    ltv_loss_multiplier: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_leakage_keys(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            leaks = detect_leakage_columns(str(k) for k in data.keys())
+            if leaks:
+                raise ValueError(
+                    f"Post-authorization leakage columns rejected at scoring time: {leaks}"
+                )
+        return data
+
+    @field_validator(
+        "tx_amount",
+        "account_age_days",
+        "velocity_1h",
+        "velocity_24h",
+        "avg_amount_30d",
+        "amount_vs_avg_ratio",
+        "device_reuse_count",
+        "prior_chargebacks",
+        "country_risk_score",
+        "estimated_margin",
+        "estimated_ltv_loss",
+        "shipping_cost",
+    )
+    @classmethod
+    def _must_be_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("Numeric pre-authorization features must be finite.")
+        return value
+
+
+class ExpectedCostsOut(BaseModel):
+    """Expected dollar costs for each triage action."""
+
+    auto_approve: float
+    manual_review: float
+    auto_block: float
+
+
+class ThresholdsOut(BaseModel):
+    """Order-specific exact analytical routing thresholds."""
+
+    p_low: float
+    p_2way: float
+    p_high: float
+
+
+class ReasonCodeOut(BaseModel):
+    """Single TreeSHAP plain-English reason code."""
+
+    feature: str
+    feature_value: float
+    shap_value: float
+    direction: Literal["increases_risk", "decreases_risk"]
+    reason_code: str
+
+
+class ScoreResponse(BaseModel):
+    """Real-time auth-time scoring response with routing decision and TreeSHAP reason codes."""
+
+    transaction_id: str
+    calibrated_fraud_prob: float
+    bucket: Literal["auto_approve", "manual_review", "auto_block"]
+    expected_costs: ExpectedCostsOut
+    thresholds: ThresholdsOut
+    top_5_reason_codes: list[ReasonCodeOut]
+    is_synthetic_model: bool
+
+
+class HealthResponse(BaseModel):
+    """Service liveness and model metadata."""
+
+    status: Literal["ok"]
+    model_family: str
+    calibration_method: str
+    is_synthetic_model: bool
+
+
+@dataclass
+class ScoringService:
+    """In-memory calibrated LightGBM risk scorer + TreeSHAP explainer."""
+
+    model: CalibratedRiskModel
+    explainer: FraudShapExplainer
+    metadata: DatasetMetadata
+    default_cost_config: CostConfig = CostConfig()
+
+    def score_transaction(self, request: ScoreRequest) -> ScoreResponse:
+        """Score a single pre-authorization transaction and return 3-way routing + SHAP."""
+        cfg = CostConfig(
+            chargeback_fee=(
+                request.chargeback_fee
+                if request.chargeback_fee is not None
+                else self.default_cost_config.chargeback_fee
+            ),
+            review_cost=(
+                request.review_cost
+                if request.review_cost is not None
+                else self.default_cost_config.review_cost
+            ),
+            review_accuracy=(
+                request.review_accuracy
+                if request.review_accuracy is not None
+                else self.default_cost_config.review_accuracy
+            ),
+            ltv_loss_multiplier=(
+                request.ltv_loss_multiplier
+                if request.ltv_loss_multiplier is not None
+                else self.default_cost_config.ltv_loss_multiplier
+            ),
+        )
+
+        row_dict: dict[str, object] = {
+            ID_COLUMN: request.transaction_id,
+            SHIPPING_COST_COLUMN: request.shipping_cost,
+        }
+        for col in PRE_AUTH_FEATURE_COLUMNS:
+            row_dict[col] = getattr(request, col)
+
+        single_df = pd.DataFrame([row_dict])
+        prob = float(self.model.predict_proba(single_df)[0])
+        routed = route_transactions(
+            single_df,
+            np.array([prob], dtype=np.float64),
+            cfg,
+            policy="cost_optimal_3way",
+        )
+        rt = routed.iloc[0]
+        bucket_str = str(rt["assigned_bucket"])
+        bucket: Literal["auto_approve", "manual_review", "auto_block"]
+        if bucket_str == "auto_approve":
+            bucket = "auto_approve"
+        elif bucket_str == "manual_review":
+            bucket = "manual_review"
+        elif bucket_str == "auto_block":
+            bucket = "auto_block"
+        else:
+            raise RuntimeError(f"Unexpected bucket assigned: {bucket_str}")
+
+        explanation = self.explainer.explain_single(
+            row=single_df.iloc[0],
+            calibrated_fraud_prob=prob,
+            assigned_bucket=bucket,
+            top_k=5,
+        )
+
+        return ScoreResponse(
+            transaction_id=request.transaction_id,
+            calibrated_fraud_prob=round(prob, 6),
+            bucket=bucket,
+            expected_costs=ExpectedCostsOut(
+                auto_approve=round(float(rt["cost_auto_approve"]), 2),
+                manual_review=round(float(rt["cost_manual_review"]), 2),
+                auto_block=round(float(rt["cost_auto_block"]), 2),
+            ),
+            thresholds=ThresholdsOut(
+                p_low=round(float(rt["p_low_threshold"]), 6),
+                p_2way=round(float(rt["p_2way_threshold"]), 6),
+                p_high=round(float(rt["p_high_threshold"]), 6),
+            ),
+            top_5_reason_codes=[
+                ReasonCodeOut(
+                    feature=rc.feature,
+                    feature_value=round(rc.feature_value, 6),
+                    shap_value=round(rc.shap_value, 6),
+                    direction=rc.direction,
+                    reason_code=rc.reason_code,
+                )
+                for rc in explanation.top_reason_codes
+            ],
+            is_synthetic_model=self.metadata.is_synthetic,
+        )
+
+
+@lru_cache(maxsize=1)
+def get_default_scoring_service() -> ScoringService:
+    """Build and cache the default deterministic synthetic calibrated scoring service."""
+    df, metadata = generate_synthetic_transactions(n_samples=10_000, seed=42)
+    splits = chronological_split(df, train_frac=0.60, val_frac=0.20, test_frac=0.20)
+    artifacts = train_and_calibrate_models(splits, seed=42)
+    explainer = FraudShapExplainer(artifacts.selected_model)
+    return ScoringService(
+        model=artifacts.selected_model,
+        explainer=explainer,
+        metadata=metadata,
+    )
+
+
+def create_app(service: ScoringService | None = None) -> FastAPI:
+    """Create the FastAPI application with /health and /score endpoints."""
+    api = FastAPI(
+        title="Chargeback vs. False-Decline Triage API",
+        version="0.1.0",
+        description=(
+            "Pre-authorization calibrated fraud probability scoring, exact expected-cost "
+            "3-way triage routing, and local TreeSHAP reason codes."
+        ),
+    )
+
+    def _resolve_service() -> ScoringService:
+        return service if service is not None else get_default_scoring_service()
+
+    @api.get("/health", response_model=HealthResponse)
+    def health() -> HealthResponse:
+        svc = _resolve_service()
+        return HealthResponse(
+            status="ok",
+            model_family="lightgbm",
+            calibration_method=svc.model.method,
+            is_synthetic_model=svc.metadata.is_synthetic,
+        )
+
+    @api.post("/score", response_model=ScoreResponse)
+    def score(payload: ScoreRequest) -> ScoreResponse:
+        svc = _resolve_service()
+        return svc.score_transaction(payload)
+
+    return api
+
+
+app = create_app()

@@ -17,10 +17,12 @@ dependencies = [
     "shap>=0.45",
     "streamlit>=1.35",
     "altair>=5.0",
+    "fastapi>=0.111",
+    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "mypy", "flake8"]
+dev = ["pytest", "mypy", "flake8", "httpx>=0.27"]
 
 [tool.setuptools.packages.find]
 where = ["."]

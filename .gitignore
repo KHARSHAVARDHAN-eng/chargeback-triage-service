@@ -18,6 +18,10 @@ dist/
 .coverage
 htmlcov/
 
+# Local external benchmark data & scratch outputs (never commit raw third-party datasets)
+data/
+artifacts/external_benchmark.json
+
 # OS & editor files
 .DS_Store
 .vscode/

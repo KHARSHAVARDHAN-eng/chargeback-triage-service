@@ -20,6 +20,7 @@ from src.data import (
     TARGET_COLUMN,
     TIMESTAMP_COLUMN,
     DatasetMetadata,
+    SchemaValidationError,
     chronological_split,
     generate_synthetic_transactions,
     load_transactions_file,
@@ -77,14 +78,22 @@ def _load_external_dataset(
     proxy_config: ProxyCostConfig,
 ) -> tuple[pd.DataFrame, DatasetMetadata]:
     """Load an external CSV/Parquet dataset using the selected benchmark or generic adapter."""
+    if not input_csv.exists():
+        raise FileNotFoundError(f"Input file not found: {input_csv}")
+    if not input_csv.is_file():
+        raise ValueError(f"Input path is not a regular file: {input_csv}")
+
     if adapter == "generic":
         return load_transactions_file(input_csv)
 
     suffix = input_csv.suffix.lower()
-    if suffix in {".parquet", ".pq"}:
-        raw_df = pd.read_parquet(input_csv)
-    else:
-        raw_df = pd.read_csv(input_csv)
+    try:
+        if suffix in {".parquet", ".pq"}:
+            raw_df = pd.read_parquet(input_csv)
+        else:
+            raw_df = pd.read_csv(input_csv)
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, OSError, ValueError) as exc:
+        raise SchemaValidationError(f"Failed to parse input file '{input_csv}': {exc}") from exc
 
     if adapter == "ieee_cis":
         return adapt_ieee_cis_df(
@@ -318,16 +327,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.input_csv is None and args.adapter != "generic":
         raise SystemExit("--adapter requires --input-csv to be provided.")
 
-    proxy_cfg = ProxyCostConfig(
-        margin_rate_proxy=args.margin_rate_proxy,
-        ltv_loss_proxy_multiplier=args.ltv_loss_proxy_multiplier,
-    )
-    payload = run_pipeline(
-        output_path=args.output,
-        input_csv=args.input_csv,
-        adapter=args.adapter,
-        proxy_config=proxy_cfg,
-    )
+    try:
+        proxy_cfg = ProxyCostConfig(
+            margin_rate_proxy=args.margin_rate_proxy,
+            ltv_loss_proxy_multiplier=args.ltv_loss_proxy_multiplier,
+        )
+        payload = run_pipeline(
+            output_path=args.output,
+            input_csv=args.input_csv,
+            adapter=args.adapter,
+            proxy_config=proxy_cfg,
+        )
+    except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
+        raise SystemExit(f"Pipeline error: {exc}") from exc
     selected_cal = payload["selected_model"]["calibration_method"]
     p3 = payload["policy_comparison_test"]["cost_optimal_3way"]
     mode_label = (

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 from streamlit.testing.v1 import AppTest
 
 from src.adapters import (
@@ -15,6 +16,7 @@ from src.adapters import (
     adapt_ieee_cis_df,
     adapt_ulb_creditcard_df,
 )
+from src.api import ScoringService, create_app
 from src.data import (
     ID_COLUMN,
     PRE_AUTH_FEATURE_COLUMNS,
@@ -774,3 +776,155 @@ def test_run_pipeline_cli_with_mock_adapters(
     gen_payload = json.loads(generic_out.read_text(encoding="utf-8"))
     assert gen_payload["data_summary"]["is_synthetic"] is False
     assert "cost_assumptions_are_proxies" not in gen_payload["data_summary"]
+
+
+def test_run_pipeline_cli_error_handling_missing_and_malformed_files(
+    tmp_path: Path,
+) -> None:
+    # 1. Missing CSV path
+    missing_path = tmp_path / "does_not_exist.csv"
+    with pytest.raises(SystemExit, match="Input file not found"):
+        run_pipeline_main(
+            [
+                "--input-csv",
+                str(missing_path),
+                "--adapter",
+                "ieee_cis",
+                "--output",
+                str(tmp_path / "out.json"),
+            ]
+        )
+
+    # 2. Empty CSV file
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("", encoding="utf-8")
+    for adapter in ("ieee_cis", "ulb", "generic"):
+        with pytest.raises(SystemExit, match="Failed to parse"):
+            run_pipeline_main(
+                [
+                    "--input-csv",
+                    str(empty_csv),
+                    "--adapter",
+                    adapter,
+                    "--output",
+                    str(tmp_path / "out.json"),
+                ]
+            )
+
+    # 3. Malformed CSV missing required schema columns
+    bad_cols_csv = tmp_path / "bad_cols.csv"
+    bad_cols_csv.write_text("foo,bar\n1,2\n3,4\n", encoding="utf-8")
+    for adapter in ("ieee_cis", "ulb", "generic"):
+        with pytest.raises(SystemExit, match="(?i)missing required columns"):
+            run_pipeline_main(
+                [
+                    "--input-csv",
+                    str(bad_cols_csv),
+                    "--adapter",
+                    adapter,
+                    "--output",
+                    str(tmp_path / "out.json"),
+                ]
+            )
+
+    # 4. --adapter set without --input-csv
+    with pytest.raises(SystemExit, match="--adapter requires --input-csv"):
+        run_pipeline_main(["--adapter", "ieee_cis"])
+
+
+# ---------------------------------------------------------------------------
+# 10. Lightweight FastAPI auth-time scoring API (/health, /score) tests
+# ---------------------------------------------------------------------------
+
+
+def test_fastapi_health_and_score_endpoints(
+    synthetic_dataset: tuple[pd.DataFrame, object],
+    trained_bundle: dict[str, object],
+) -> None:
+    _, meta = synthetic_dataset
+    splits = trained_bundle["splits"]
+    artifacts = trained_bundle["artifacts"]
+    selected_model = getattr(artifacts, "selected_model")
+    test_df = getattr(splits, "test")
+
+    service = ScoringService(
+        model=selected_model,
+        explainer=FraudShapExplainer(selected_model),
+        metadata=meta,  # type: ignore[arg-type]
+    )
+    client = TestClient(create_app(service=service))
+
+    # 1. GET /health
+    health_resp = client.get("/health")
+    assert health_resp.status_code == 200
+    health_body = health_resp.json()
+    assert health_body["status"] == "ok"
+    assert health_body["model_family"] == "lightgbm"
+    assert health_body["calibration_method"] == selected_model.method
+    assert health_body["is_synthetic_model"] is True
+
+    # 2. POST /score on a low-risk order
+    low_risk_payload = {
+        "transaction_id": "TX-API-SAFE",
+        "tx_amount": 45.0,
+        "tx_hour": 14,
+        "account_age_days": 540,
+        "velocity_1h": 0,
+        "velocity_24h": 1,
+        "avg_amount_30d": 50.0,
+        "amount_vs_avg_ratio": 0.9,
+        "shipping_billing_mismatch": 0,
+        "device_reuse_count": 0,
+        "is_digital_goods": 0,
+        "prior_chargebacks": 0,
+        "country_risk_score": 0.05,
+        "estimated_margin": 15.0,
+        "estimated_ltv_loss": 120.0,
+        "shipping_cost": 6.0,
+    }
+    safe_resp = client.post("/score", json=low_risk_payload)
+    assert safe_resp.status_code == 200
+    safe_body = safe_resp.json()
+    assert safe_body["transaction_id"] == "TX-API-SAFE"
+    assert safe_body["bucket"] == "auto_approve"
+    assert 0.0 < safe_body["calibrated_fraud_prob"] < 0.2
+    assert set(safe_body["expected_costs"].keys()) == {
+        "auto_approve",
+        "manual_review",
+        "auto_block",
+    }
+    assert len(safe_body["top_5_reason_codes"]) == 5
+
+    # 3. POST /score matches exact batch routing on a real held-out auto_block test row
+    high_row = test_df.loc[test_df[ID_COLUMN] == "TX-009291"].iloc[0]
+    high_payload = {
+        "transaction_id": str(high_row[ID_COLUMN]),
+        **{col: float(high_row[col]) for col in PRE_AUTH_FEATURE_COLUMNS},
+        "tx_hour": int(high_row["tx_hour"]),
+        "shipping_billing_mismatch": int(high_row["shipping_billing_mismatch"]),
+        "is_digital_goods": int(high_row["is_digital_goods"]),
+        "shipping_cost": float(high_row["shipping_cost"]),
+    }
+    high_resp = client.post("/score", json=high_payload)
+    assert high_resp.status_code == 200
+    high_body = high_resp.json()
+    assert high_body["bucket"] == "auto_block"
+    assert high_body["calibrated_fraud_prob"] > 0.8
+    assert len(high_body["top_5_reason_codes"]) == 5
+    for rc in high_body["top_5_reason_codes"]:
+        assert rc["feature"] in PRE_AUTH_FEATURE_COLUMNS
+        assert rc["direction"] in {"increases_risk", "decreases_risk"}
+        assert len(rc["reason_code"]) > 10
+
+    # 4. POST /score strictly rejects post-authorization leakage columns with HTTP 422
+    leaky_payload = dict(low_risk_payload)
+    leaky_payload["chargeback_date"] = "2025-05-01"
+    leak_resp = client.post("/score", json=leaky_payload)
+    assert leak_resp.status_code == 422
+    assert "leakage" in leak_resp.text.lower()
+
+    # 5. POST /score strictly rejects out-of-bounds values with HTTP 422
+    bad_payload = dict(low_risk_payload)
+    bad_payload["tx_amount"] = -10.0
+    bad_resp = client.post("/score", json=bad_payload)
+    assert bad_resp.status_code == 422

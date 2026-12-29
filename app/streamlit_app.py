@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import io
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from src.adapters import (
+# Ensure repository root is importable when hosted on Streamlit Community Cloud
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from src.adapters import (  # noqa: E402
     AdapterName,
     ProxyCostConfig,
     adapt_ieee_cis_df,
     adapt_ulb_creditcard_df,
 )
-from src.data import (
+from src.data import (  # noqa: E402
     ID_COLUMN,
     SHIPPING_COST_COLUMN,
     TARGET_COLUMN,
@@ -28,8 +35,8 @@ from src.data import (
     generate_synthetic_transactions,
     load_transactions_file,
 )
-from src.explain import FraudShapExplainer
-from src.triage import (
+from src.explain import FraudShapExplainer  # noqa: E402
+from src.triage import (  # noqa: E402
     CostConfig,
     TrainingArtifacts,
     compare_policies,

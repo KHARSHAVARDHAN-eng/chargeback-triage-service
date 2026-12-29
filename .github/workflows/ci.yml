@@ -38,6 +38,22 @@ jobs:
           git diff --exit-code artifacts/metrics_and_policy.json
           test -z "$(git status --porcelain artifacts/)"
 
+      - name: Live FastAPI /health HTTP 200 check
+        run: |
+          uvicorn src.api:app --host 127.0.0.1 --port 8000 &
+          API_PID=$!
+          trap "kill ${API_PID} 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/health || true)
+            if [ "${STATUS}" = "200" ]; then
+              echo "FastAPI health check passed: HTTP ${STATUS}"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "FastAPI health check failed to return HTTP 200"
+          exit 1
+
       - name: Live Streamlit /_stcore/health HTTP 200 check
         run: |
           streamlit run app/streamlit_app.py \

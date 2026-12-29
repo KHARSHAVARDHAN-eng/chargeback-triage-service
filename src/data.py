@@ -561,27 +561,41 @@ def load_transactions_file(
     """Load and strictly validate an external CSV or Parquet transaction log."""
     if isinstance(source, (str, Path)):
         path = Path(source)
+        if not path.exists():
+            raise FileNotFoundError(f"Input file not found: {path}")
         resolved_name = filename or path.name
         suffix = path.suffix.lower()
-        if suffix == ".csv":
-            raw_df = pd.read_csv(path)
-        elif suffix in {".parquet", ".pq"}:
-            raw_df = pd.read_parquet(path)
-        else:
-            raise SchemaValidationError(
-                f"Unsupported file format '{suffix}'. Expected .csv or .parquet."
-            )
+        try:
+            if suffix == ".csv":
+                raw_df = pd.read_csv(path)
+            elif suffix in {".parquet", ".pq"}:
+                raw_df = pd.read_parquet(path)
+            else:
+                raise SchemaValidationError(
+                    f"Unsupported file format '{suffix}'. Expected .csv or .parquet."
+                )
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, OSError, ValueError) as exc:
+            if isinstance(exc, SchemaValidationError):
+                raise
+            raise SchemaValidationError(f"Failed to parse input file '{path}': {exc}") from exc
     else:
         resolved_name = filename or getattr(source, "name", "uploaded_file.csv")
         suffix = Path(resolved_name).suffix.lower()
-        if suffix == ".csv":
-            raw_df = pd.read_csv(source)
-        elif suffix in {".parquet", ".pq"}:
-            raw_df = pd.read_parquet(source)
-        else:
+        try:
+            if suffix == ".csv":
+                raw_df = pd.read_csv(source)
+            elif suffix in {".parquet", ".pq"}:
+                raw_df = pd.read_parquet(source)
+            else:
+                raise SchemaValidationError(
+                    f"Unsupported uploaded file format '{suffix}'. Expected .csv or .parquet."
+                )
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, OSError, ValueError) as exc:
+            if isinstance(exc, SchemaValidationError):
+                raise
             raise SchemaValidationError(
-                f"Unsupported uploaded file format '{suffix}'. Expected .csv or .parquet."
-            )
+                f"Failed to parse uploaded file '{resolved_name}': {exc}"
+            ) from exc
 
     validated = validate_transactions_df(raw_df, require_target=True)
     metadata = DatasetMetadata(

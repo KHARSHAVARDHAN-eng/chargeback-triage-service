@@ -54,14 +54,16 @@ chargeback-triage-service/
 │   ├── adapters.py      # Strictly causal IEEE-CIS and ULB Credit Card adapters with explicit proxy cost labeling
 │   ├── triage.py        # LightGBM (class-balanced) + Logistic Regression, val OOF Platt/Isotonic calibration, exact 3-way cost router
 │   ├── explain.py       # TreeSHAP local attributions -> top-5 plain-English reason codes per flagged transaction
+│   ├── api.py           # Lightweight FastAPI real-time auth-time scoring API (/health, /score) with leakage rejection
 │   └── run_pipeline.py  # Deterministic runner supporting default synthetic mode or --input-csv --adapter {ieee_cis,ulb,generic}
 ├── app/
 │   └── streamlit_app.py # Interactive console: synthetic/upload mode banner, schema adapters, live cost sliders, curves, SHAP inspector
 ├── tests/
-│   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, split, calibration, cost math, SHAP, determinism, AppTest
+│   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, CLI errors, FastAPI, calibration, cost math, SHAP, AppTest
 ├── artifacts/
 │   └── metrics_and_policy.json  # Deterministic machine-independent evaluation artifact
-└── .github/workflows/ci.yml     # Python 3.11 CI: pytest, mypy, flake8, deterministic artifact check, live Streamlit health check
+├── packages.txt         # System dependency (libgomp1) for LightGBM on Debian/Streamlit Community Cloud
+└── .github/workflows/ci.yml     # Python 3.11 CI: pytest, mypy, flake8, deterministic artifact check, FastAPI & Streamlit health checks
 ```
 
 ### Hybrid Data Strategy
@@ -183,7 +185,40 @@ mypy
 flake8
 ```
 
-### 4. Launch the interactive Streamlit console
+### 4. Launch the lightweight FastAPI auth-time scoring API
+
+```bash
+uvicorn src.api:app --host 127.0.0.1 --port 8000
+```
+
+Verify liveness and score a pre-authorization order:
+
+```bash
+curl -i http://127.0.0.1:8000/health
+
+curl -s -X POST http://127.0.0.1:8000/score \
+  -H "Content-Type: application/json" \
+  -d '{
+    "transaction_id": "TX-LIVE-001",
+    "tx_amount": 176.97,
+    "tx_hour": 3,
+    "account_age_days": 8,
+    "velocity_1h": 4,
+    "velocity_24h": 5,
+    "avg_amount_30d": 65.0,
+    "amount_vs_avg_ratio": 2.72,
+    "shipping_billing_mismatch": 1,
+    "device_reuse_count": 4,
+    "is_digital_goods": 0,
+    "prior_chargebacks": 0,
+    "country_risk_score": 0.42,
+    "estimated_margin": 58.11,
+    "estimated_ltv_loss": 95.0,
+    "shipping_cost": 9.37
+  }'
+```
+
+### 5. Launch the interactive Streamlit console
 
 ```bash
 streamlit run app/streamlit_app.py
@@ -194,3 +229,20 @@ Verify health endpoint locally:
 ```bash
 curl -i http://127.0.0.1:8501/_stcore/health
 ```
+
+### 6. External Benchmark Reproduction Steps (IEEE-CIS / ULB)
+
+No third-party benchmark CSVs are committed to this repository. To run locally against public Kaggle benchmarks (keeping `artifacts/metrics_and_policy.json` untouched):
+
+1. Download `train_transaction.csv` from Kaggle's **IEEE-CIS Fraud Detection** competition or `creditcard.csv` from the **ULB Machine Learning Group Credit Card Fraud Detection** dataset into a local git-ignored `data/` folder (e.g., `data/train_transaction.csv` or `data/creditcard.csv`).
+2. Run the pipeline writing to a separate output file:
+   ```bash
+   python -m src.run_pipeline \
+     --input-csv data/train_transaction.csv \
+     --adapter ieee_cis \
+     --margin-rate-proxy 0.30 \
+     --ltv-loss-proxy-multiplier 0.50 \
+     --output artifacts/external_benchmark.json
+   ```
+   *(Or `--input-csv data/creditcard.csv --adapter ulb --output artifacts/external_benchmark.json`.)*
+3. Inspect `artifacts/external_benchmark.json`, which records `is_synthetic: false`, `cost_assumptions_are_proxies: true`, and explicit `PROXY:` labels for `estimated_margin` and `estimated_ltv_loss`.
