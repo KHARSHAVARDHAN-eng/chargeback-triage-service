@@ -1,0 +1,529 @@
+{
+  "data_summary": {
+    "is_synthetic": true,
+    "source_name": "synthetic_ecommerce_transactions_v1",
+    "seed": 42,
+    "n_total": 10000,
+    "n_train": 6000,
+    "n_val": 2000,
+    "n_test": 2000,
+    "fraud_rate_total": 0.0387,
+    "fraud_rate_train": 0.037,
+    "fraud_rate_val": 0.0425,
+    "fraud_rate_test": 0.04,
+    "split_boundaries": {
+      "train_start": "2025-01-01T00:30:37",
+      "train_end": "2025-02-23T17:41:14",
+      "val_start": "2025-02-23T17:44:29",
+      "val_end": "2025-03-13T17:23:08",
+      "test_start": "2025-03-13T17:30:20",
+      "test_end": "2025-04-01T00:00:00"
+    }
+  },
+  "cost_parameters": {
+    "chargeback_fee": 15.0,
+    "review_cost": 6.0,
+    "review_accuracy": 0.85,
+    "ltv_loss_multiplier": 1.0
+  },
+  "model_comparison_val": {
+    "logistic_regression": {
+      "brier_score": 0.028227,
+      "log_loss": 0.103738
+    },
+    "lightgbm_uncalibrated": {
+      "brier_score": 0.031431,
+      "log_loss": 0.125972
+    },
+    "lightgbm_platt_sigmoid": {
+      "brier_score": 0.021256,
+      "log_loss": 0.082927
+    },
+    "lightgbm_isotonic": {
+      "brier_score": 0.020198,
+      "log_loss": 0.084472
+    }
+  },
+  "selected_model": {
+    "model_family": "lightgbm",
+    "calibration_method": "platt_sigmoid",
+    "selection_criterion": "lowest_validation_oof_log_loss"
+  },
+  "model_comparison_test": {
+    "logistic_regression": {
+      "roc_auc": 0.948594,
+      "pr_auc": 0.52699,
+      "brier_score": 0.026394,
+      "log_loss": 0.092683,
+      "confusion_matrix_at_0_5": {
+        "tn": 1905,
+        "fp": 15,
+        "fn": 57,
+        "tp": 23
+      }
+    },
+    "lightgbm_uncalibrated": {
+      "roc_auc": 0.9811,
+      "pr_auc": 0.754283,
+      "brier_score": 0.025,
+      "log_loss": 0.101003,
+      "confusion_matrix_at_0_5": {
+        "tn": 1876,
+        "fp": 44,
+        "fn": 8,
+        "tp": 72
+      }
+    },
+    "lightgbm_platt_sigmoid": {
+      "roc_auc": 0.9811,
+      "pr_auc": 0.754283,
+      "brier_score": 0.016736,
+      "log_loss": 0.06,
+      "confusion_matrix_at_0_5": {
+        "tn": 1905,
+        "fp": 15,
+        "fn": 32,
+        "tp": 48
+      }
+    },
+    "lightgbm_isotonic": {
+      "roc_auc": 0.977992,
+      "pr_auc": 0.70112,
+      "brier_score": 0.016735,
+      "log_loss": 0.06158,
+      "confusion_matrix_at_0_5": {
+        "tn": 1895,
+        "fp": 25,
+        "fn": 19,
+        "tp": 61
+      }
+    }
+  },
+  "policy_comparison_test": {
+    "approve_all": {
+      "bucket_counts": {
+        "auto_approve": 2000,
+        "manual_review": 0,
+        "auto_block": 0
+      },
+      "total_net_cost": 16431.47,
+      "total_net_margin": 67427.17,
+      "oracle_max_margin": 83858.64,
+      "savings_vs_approve_all": 0.0,
+      "savings_vs_naive_0_5": -5490.69,
+      "savings_vs_2way": -5574.37,
+      "expected_fraud_loss": 16431.47,
+      "expected_false_decline_loss": 0.0,
+      "manual_review_spend": 0.0
+    },
+    "naive_threshold_0.5": {
+      "bucket_counts": {
+        "auto_approve": 1937,
+        "manual_review": 0,
+        "auto_block": 63
+      },
+      "total_net_cost": 10940.78,
+      "total_net_margin": 72917.86,
+      "oracle_max_margin": 83858.64,
+      "savings_vs_approve_all": 5490.69,
+      "savings_vs_naive_0_5": 0.0,
+      "savings_vs_2way": -83.68,
+      "expected_fraud_loss": 8402.44,
+      "expected_false_decline_loss": 2538.34,
+      "manual_review_spend": 0.0
+    },
+    "cost_optimal_2way": {
+      "bucket_counts": {
+        "auto_approve": 1945,
+        "manual_review": 0,
+        "auto_block": 55
+      },
+      "total_net_cost": 10857.1,
+      "total_net_margin": 73001.54,
+      "oracle_max_margin": 83858.64,
+      "savings_vs_approve_all": 5574.37,
+      "savings_vs_naive_0_5": 83.68,
+      "savings_vs_2way": 0.0,
+      "expected_fraud_loss": 8364.07,
+      "expected_false_decline_loss": 2493.03,
+      "manual_review_spend": 0.0
+    },
+    "cost_optimal_3way": {
+      "bucket_counts": {
+        "auto_approve": 1887,
+        "manual_review": 104,
+        "auto_block": 9
+      },
+      "total_net_cost": 5975.06,
+      "total_net_margin": 77883.58,
+      "oracle_max_margin": 83858.64,
+      "savings_vs_approve_all": 10456.41,
+      "savings_vs_naive_0_5": 4965.72,
+      "savings_vs_2way": 4882.04,
+      "expected_fraud_loss": 3562.85,
+      "expected_false_decline_loss": 1788.21,
+      "manual_review_spend": 624.0
+    }
+  },
+  "calibration_bins_test": [
+    {
+      "bin_lower": 0.0,
+      "bin_upper": 0.1,
+      "count": 1863,
+      "mean_predicted_prob": 0.009872,
+      "empirical_fraud_rate": 0.002684
+    },
+    {
+      "bin_lower": 0.1,
+      "bin_upper": 0.2,
+      "count": 36,
+      "mean_predicted_prob": 0.135218,
+      "empirical_fraud_rate": 0.222222
+    },
+    {
+      "bin_lower": 0.2,
+      "bin_upper": 0.3,
+      "count": 15,
+      "mean_predicted_prob": 0.239437,
+      "empirical_fraud_rate": 0.4
+    },
+    {
+      "bin_lower": 0.3,
+      "bin_upper": 0.4,
+      "count": 12,
+      "mean_predicted_prob": 0.355016,
+      "empirical_fraud_rate": 0.5
+    },
+    {
+      "bin_lower": 0.4,
+      "bin_upper": 0.5,
+      "count": 11,
+      "mean_predicted_prob": 0.447752,
+      "empirical_fraud_rate": 0.636364
+    },
+    {
+      "bin_lower": 0.5,
+      "bin_upper": 0.6,
+      "count": 13,
+      "mean_predicted_prob": 0.540657,
+      "empirical_fraud_rate": 0.692308
+    },
+    {
+      "bin_lower": 0.6,
+      "bin_upper": 0.7,
+      "count": 19,
+      "mean_predicted_prob": 0.64538,
+      "empirical_fraud_rate": 0.842105
+    },
+    {
+      "bin_lower": 0.7,
+      "bin_upper": 0.8,
+      "count": 23,
+      "mean_predicted_prob": 0.748935,
+      "empirical_fraud_rate": 0.652174
+    },
+    {
+      "bin_lower": 0.8,
+      "bin_upper": 0.9,
+      "count": 8,
+      "mean_predicted_prob": 0.840857,
+      "empirical_fraud_rate": 1.0
+    }
+  ],
+  "sample_flagged_explanations": [
+    {
+      "transaction_id": "TX-009291",
+      "assigned_bucket": "auto_block",
+      "actual_is_fraud": 1,
+      "tx_amount": 174.03,
+      "calibrated_fraud_prob": 0.874896,
+      "expected_costs": {
+        "auto_approve": 165.38,
+        "manual_review": 33.65,
+        "auto_block": 18.95
+      },
+      "top_5_reason_codes": [
+        {
+          "feature": "prior_chargebacks",
+          "feature_value": 2.0,
+          "shap_value": 3.673825,
+          "direction": "increases_risk",
+          "reason_code": "Account has 2 prior chargeback(s) (increases risk)"
+        },
+        {
+          "feature": "tx_amount",
+          "feature_value": 174.03,
+          "shap_value": 1.177269,
+          "direction": "increases_risk",
+          "reason_code": "Transaction amount is $174.03 (increases risk)"
+        },
+        {
+          "feature": "estimated_margin",
+          "feature_value": 102.9,
+          "shap_value": 1.166377,
+          "direction": "increases_risk",
+          "reason_code": "Estimated order gross margin is $102.90 (increases risk)"
+        },
+        {
+          "feature": "amount_vs_avg_ratio",
+          "feature_value": 5.7971,
+          "shap_value": 0.916551,
+          "direction": "increases_risk",
+          "reason_code": "Order amount is 5.80x the customer 30-day average (increases risk)"
+        },
+        {
+          "feature": "account_age_days",
+          "feature_value": 9.0,
+          "shap_value": 0.771865,
+          "direction": "increases_risk",
+          "reason_code": "Newly created account (9 day(s) old) (increases risk)"
+        }
+      ]
+    },
+    {
+      "transaction_id": "TX-008047",
+      "assigned_bucket": "auto_block",
+      "actual_is_fraud": 1,
+      "tx_amount": 176.97,
+      "calibrated_fraud_prob": 0.863118,
+      "expected_costs": {
+        "auto_approve": 173.78,
+        "manual_review": 35.86,
+        "auto_block": 25.26
+      },
+      "top_5_reason_codes": [
+        {
+          "feature": "device_reuse_count",
+          "feature_value": 4.0,
+          "shap_value": 3.982431,
+          "direction": "increases_risk",
+          "reason_code": "Device fingerprint reused across 4 other account(s) (increases risk)"
+        },
+        {
+          "feature": "shipping_billing_mismatch",
+          "feature_value": 1.0,
+          "shap_value": 1.549108,
+          "direction": "increases_risk",
+          "reason_code": "Shipping and billing addresses do not match (increases risk)"
+        },
+        {
+          "feature": "velocity_1h",
+          "feature_value": 4.0,
+          "shap_value": 1.537006,
+          "direction": "increases_risk",
+          "reason_code": "Short-term velocity of 4 order(s) in the last 1h (increases risk)"
+        },
+        {
+          "feature": "velocity_24h",
+          "feature_value": 5.0,
+          "shap_value": 0.476689,
+          "direction": "increases_risk",
+          "reason_code": "24-hour checkout velocity of 5 order(s) (increases risk)"
+        },
+        {
+          "feature": "estimated_margin",
+          "feature_value": 58.11,
+          "shap_value": 0.456588,
+          "direction": "increases_risk",
+          "reason_code": "Estimated order gross margin is $58.11 (increases risk)"
+        }
+      ]
+    },
+    {
+      "transaction_id": "TX-008035",
+      "assigned_bucket": "auto_block",
+      "actual_is_fraud": 1,
+      "tx_amount": 178.67,
+      "calibrated_fraud_prob": 0.855996,
+      "expected_costs": {
+        "auto_approve": 165.78,
+        "manual_review": 35.91,
+        "auto_block": 33.65
+      },
+      "top_5_reason_codes": [
+        {
+          "feature": "prior_chargebacks",
+          "feature_value": 2.0,
+          "shap_value": 4.982658,
+          "direction": "increases_risk",
+          "reason_code": "Account has 2 prior chargeback(s) (increases risk)"
+        },
+        {
+          "feature": "tx_amount",
+          "feature_value": 178.67,
+          "shap_value": 1.105571,
+          "direction": "increases_risk",
+          "reason_code": "Transaction amount is $178.67 (increases risk)"
+        },
+        {
+          "feature": "estimated_margin",
+          "feature_value": 108.97,
+          "shap_value": 0.909414,
+          "direction": "increases_risk",
+          "reason_code": "Estimated order gross margin is $108.97 (increases risk)"
+        },
+        {
+          "feature": "country_risk_score",
+          "feature_value": 0.4618,
+          "shap_value": 0.846984,
+          "direction": "increases_risk",
+          "reason_code": "Billing country risk score is 0.46 (increases risk)"
+        },
+        {
+          "feature": "device_reuse_count",
+          "feature_value": 0.0,
+          "shap_value": -0.263209,
+          "direction": "decreases_risk",
+          "reason_code": "Single-account device with 0 prior reuses (reduces risk)"
+        }
+      ]
+    },
+    {
+      "transaction_id": "TX-009897",
+      "assigned_bucket": "manual_review",
+      "actual_is_fraud": 1,
+      "tx_amount": 132.83,
+      "calibrated_fraud_prob": 0.831781,
+      "expected_costs": {
+        "auto_approve": 129.84,
+        "manual_review": 30.16,
+        "auto_block": 31.24
+      },
+      "top_5_reason_codes": [
+        {
+          "feature": "device_reuse_count",
+          "feature_value": 4.0,
+          "shap_value": 4.039159,
+          "direction": "increases_risk",
+          "reason_code": "Device fingerprint reused across 4 other account(s) (increases risk)"
+        },
+        {
+          "feature": "shipping_billing_mismatch",
+          "feature_value": 1.0,
+          "shap_value": 2.852419,
+          "direction": "increases_risk",
+          "reason_code": "Shipping and billing addresses do not match (increases risk)"
+        },
+        {
+          "feature": "account_age_days",
+          "feature_value": 15.0,
+          "shap_value": 0.434269,
+          "direction": "increases_risk",
+          "reason_code": "Young account (15 day(s) old) (increases risk)"
+        },
+        {
+          "feature": "avg_amount_30d",
+          "feature_value": 284.18,
+          "shap_value": 0.369284,
+          "direction": "increases_risk",
+          "reason_code": "Customer 30-day average order value is $284.18 (increases risk)"
+        },
+        {
+          "feature": "tx_amount",
+          "feature_value": 132.83,
+          "shap_value": 0.177285,
+          "direction": "increases_risk",
+          "reason_code": "Transaction amount is $132.83 (increases risk)"
+        }
+      ]
+    },
+    {
+      "transaction_id": "TX-008589",
+      "assigned_bucket": "manual_review",
+      "actual_is_fraud": 1,
+      "tx_amount": 125.36,
+      "calibrated_fraud_prob": 0.808391,
+      "expected_costs": {
+        "auto_approve": 120.0,
+        "manual_review": 28.8,
+        "auto_block": 32.03
+      },
+      "top_5_reason_codes": [
+        {
+          "feature": "velocity_1h",
+          "feature_value": 6.0,
+          "shap_value": 3.066689,
+          "direction": "increases_risk",
+          "reason_code": "Short-term velocity of 6 order(s) in the last 1h (increases risk)"
+        },
+        {
+          "feature": "device_reuse_count",
+          "feature_value": 2.0,
+          "shap_value": 1.924085,
+          "direction": "increases_risk",
+          "reason_code": "Device fingerprint reused across 2 other account(s) (increases risk)"
+        },
+        {
+          "feature": "country_risk_score",
+          "feature_value": 0.4304,
+          "shap_value": 1.701635,
+          "direction": "increases_risk",
+          "reason_code": "Billing country risk score is 0.43 (increases risk)"
+        },
+        {
+          "feature": "velocity_24h",
+          "feature_value": 8.0,
+          "shap_value": 1.036456,
+          "direction": "increases_risk",
+          "reason_code": "24-hour checkout velocity of 8 order(s) (increases risk)"
+        },
+        {
+          "feature": "account_age_days",
+          "feature_value": 229.0,
+          "shap_value": -0.291658,
+          "direction": "decreases_risk",
+          "reason_code": "Established account age of 229 day(s) (reduces risk)"
+        }
+      ]
+    },
+    {
+      "transaction_id": "TX-008802",
+      "assigned_bucket": "manual_review",
+      "actual_is_fraud": 0,
+      "tx_amount": 146.06,
+      "calibrated_fraud_prob": 0.795374,
+      "expected_costs": {
+        "auto_approve": 134.94,
+        "manual_review": 31.91,
+        "auto_block": 37.79
+      },
+      "top_5_reason_codes": [
+        {
+          "feature": "prior_chargebacks",
+          "feature_value": 2.0,
+          "shap_value": 5.580164,
+          "direction": "increases_risk",
+          "reason_code": "Account has 2 prior chargeback(s) (increases risk)"
+        },
+        {
+          "feature": "tx_amount",
+          "feature_value": 146.06,
+          "shap_value": 1.257896,
+          "direction": "increases_risk",
+          "reason_code": "Transaction amount is $146.06 (increases risk)"
+        },
+        {
+          "feature": "estimated_margin",
+          "feature_value": 54.32,
+          "shap_value": 0.778568,
+          "direction": "increases_risk",
+          "reason_code": "Estimated order gross margin is $54.32 (increases risk)"
+        },
+        {
+          "feature": "device_reuse_count",
+          "feature_value": 0.0,
+          "shap_value": -0.258854,
+          "direction": "decreases_risk",
+          "reason_code": "Single-account device with 0 prior reuses (reduces risk)"
+        },
+        {
+          "feature": "estimated_ltv_loss",
+          "feature_value": 130.35,
+          "shap_value": 0.256183,
+          "direction": "increases_risk",
+          "reason_code": "Estimated false-decline LTV exposure is $130.35 (increases risk)"
+        }
+      ]
+    }
+  ]
+}
