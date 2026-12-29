@@ -2,7 +2,7 @@
 
 A calibrated payment risk modeling and exact expected-cost 3-way triage service (`chargeback-triage-service`) that routes e-commerce orders into **`auto_approve`**, **`manual_review`**, or **`auto_block`** while surfacing local **TreeSHAP** plain-English reason codes.
 
-> **Synthetic Data Disclaimer (`is_synthetic=True`):** All benchmark metrics below and the default Streamlit console dataset are generated from a deterministic synthetic pre-authorization e-commerce transaction generator (`seed=42`, `n=10,000`, `3.87%` overall fraud rate). They demonstrate the calibration, expected-cost triage math, leakage validation, and explanation architecture — **not** production merchant payment logs. Upload a schema-compliant CSV or Parquet file in the Streamlit console to run on external data (`is_synthetic=False`).
+> **Synthetic Data Disclaimer (`is_synthetic=True`):** All benchmark metrics below and the default console dataset are generated from a deterministic synthetic pre-authorization e-commerce transaction generator (`seed=42`, `n=10,000`, `3.87%` overall fraud rate). They demonstrate the calibration, expected-cost triage math, leakage validation, and explanation architecture — **not** production merchant payment logs. Run `python -m src.run_pipeline --input-csv ... --adapter ...` to evaluate external CSV/Parquet logs (`is_synthetic=False`).
 
 ---
 
@@ -54,16 +54,17 @@ chargeback-triage-service/
 │   ├── adapters.py      # Strictly causal IEEE-CIS and ULB Credit Card adapters with explicit proxy cost labeling
 │   ├── triage.py        # LightGBM (class-balanced) + Logistic Regression, val OOF Platt/Isotonic calibration, exact 3-way cost router
 │   ├── explain.py       # TreeSHAP local attributions -> top-5 plain-English reason codes per flagged transaction
-│   ├── api.py           # Lightweight FastAPI real-time auth-time scoring API (/health, /score) with leakage rejection
+│   ├── api.py           # FastAPI real-time API (/health, /metrics, /score) with CORS, lifespan bundle loading, & leakage rejection
 │   └── run_pipeline.py  # Deterministic runner supporting default synthetic mode or --input-csv --adapter {ieee_cis,ulb,generic}
-├── app/
-│   └── streamlit_app.py # Interactive console: synthetic/upload mode banner, schema adapters, live cost sliders, curves, SHAP inspector
+├── frontend/
+│   ├── src/components/  # React + TypeScript + pure CSS UI: PolicyOverview, CalibrationAndCostCharts, LiveOrderScorer
+│   ├── src/api.ts       # Typed fetch client wired to FastAPI /health, /metrics, /score
+│   └── package.json     # Lean Vite + React + TypeScript setup (zero heavy UI framework bloat)
 ├── tests/
-│   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, CLI errors, FastAPI, calibration, cost math, SHAP, AppTest
+│   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, CLI errors, FastAPI/CORS/lifespan, cost math, SHAP
 ├── artifacts/
 │   └── metrics_and_policy.json  # Deterministic machine-independent evaluation artifact
-├── packages.txt         # System dependency (libgomp1) for LightGBM on Debian/Streamlit Community Cloud
-└── .github/workflows/ci.yml     # Python 3.11 CI: pytest, mypy, flake8, deterministic artifact check, FastAPI & Streamlit health checks
+└── .github/workflows/ci.yml     # Python 3.11 + Node 22 CI: pytest, mypy, flake8, determinism, live FastAPI check, Vite build
 ```
 
 ### Hybrid Data Strategy
@@ -71,7 +72,7 @@ chargeback-triage-service/
 This repository uses a **hybrid data strategy** to balance reproducible engineering verification with real-world external benchmark evaluation:
 
 - **Default Synthetic Mode (`seed=42`, `is_synthetic=True`):** Running `python -m src.run_pipeline` with no arguments generates 10,000 deterministic pre-authorization orders containing explicit order economics (`estimated_margin`, `estimated_ltv_loss`, `shipping_cost`). This guarantees zero-download CI reproducibility, byte-for-byte artifact determinism across platforms, and exact validation of the 3-way expected-cost math.
-- **External Benchmark & Merchant Mode (`--input-csv`, `is_synthetic=False`):** Use [`src/adapters.py`](src/adapters.py) via CLI flags (`--adapter ieee_cis`, `--adapter ulb`, or `--adapter generic`) or the Streamlit sidebar uploader to evaluate real datasets locally without committing third-party data to git:
+- **External Benchmark & Merchant Mode (`--input-csv`, `is_synthetic=False`):** Use [`src/adapters.py`](src/adapters.py) via CLI flags (`--adapter ieee_cis`, `--adapter ulb`, or `--adapter generic`) to evaluate real datasets locally without committing third-party data to git:
   - **`ieee_cis`:** Maps `TransactionID`, `TransactionDT`, `TransactionAMT`/`TransactionAmt`, and `isFraud` (plus optional `card1`, `ProductCD`, `P_emaildomain`/`R_emaildomain`, `DeviceInfo`, `D1`, `addr2`) into the canonical pre-auth schema using strictly causal (past-only) rolling velocity, 30-day average amount, and device-reuse features.
   - **`ulb`:** Maps `Time`, `Amount`, and `Class` (plus optional row-local `V1..V28` PCA tail-risk magnitude) using strictly causal stream velocity and expanding average amount features.
   - **`generic`:** Loads merchant CSV/Parquet files already matching the canonical pre-authorization contract (accepts either `tx_timestamp` or `timestamp`).
@@ -185,18 +186,19 @@ mypy
 flake8
 ```
 
-### 4. Launch the lightweight FastAPI auth-time scoring API
+### 4. Launch the FastAPI backend (`/health`, `/metrics`, `/score`)
 
-`python -m src.run_pipeline` pre-serializes a lightweight git-ignored `artifacts/model_bundle.joblib`, which the FastAPI `lifespan` hook loads eagerly at server startup (falling back to in-memory deterministic training only if the bundle is absent):
+`python -m src.run_pipeline` pre-serializes a lightweight git-ignored `artifacts/model_bundle.joblib`, which the FastAPI `lifespan` hook loads eagerly at server startup (falling back to in-memory deterministic training only if the bundle is absent). Configure CORS allowed origins via `TRIAGE_ALLOWED_ORIGINS` (defaults to `http://localhost:5173,http://127.0.0.1:5173`):
 
 ```bash
 uvicorn src.api:app --host 127.0.0.1 --port 8000
 ```
 
-Verify liveness and score a pre-authorization order:
+Verify liveness, metrics artifact, and live order scoring:
 
 ```bash
 curl -i http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/metrics | head -n 20
 
 curl -s -X POST http://127.0.0.1:8000/score \
   -H "Content-Type: application/json" \
@@ -220,16 +222,19 @@ curl -s -X POST http://127.0.0.1:8000/score \
   }'
 ```
 
-### 5. Launch the interactive Streamlit console
+### 5. Launch the React + CSS frontend (`frontend/`)
 
 ```bash
-streamlit run app/streamlit_app.py
+cd frontend
+npm install
+npm run dev
 ```
 
-Verify health endpoint locally:
+Open `http://localhost:5173` (set `VITE_API_BASE_URL` if the FastAPI backend is hosted on a different origin). To build a production static bundle:
 
 ```bash
-curl -i http://127.0.0.1:8501/_stcore/health
+cd frontend
+npm run build
 ```
 
 ### 6. External Benchmark Reproduction Steps (IEEE-CIS / ULB)

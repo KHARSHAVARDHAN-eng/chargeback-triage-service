@@ -1,15 +1,18 @@
-"""Lightweight FastAPI real-time pre-authorization scoring API (/health, /score)."""
+"""Lightweight FastAPI real-time pre-authorization scoring API (/health, /metrics, /score)."""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+import json
 import math
+import os
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 import joblib
 import numpy as np
 import pandas as pd
@@ -33,7 +36,28 @@ from src.triage import (
 )
 
 DEFAULT_MODEL_BUNDLE_PATH = Path("artifacts/model_bundle.joblib")
+DEFAULT_METRICS_ARTIFACT_PATH = Path("artifacts/metrics_and_policy.json")
+DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
+ALLOWED_ORIGINS_ENV_VAR = "TRIAGE_ALLOWED_ORIGINS"
+ALLOWED_COST_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "chargeback_fee",
+        "review_cost",
+        "review_accuracy",
+        "ltv_loss_multiplier",
+    }
+)
 ModelSource = Literal["serialized_bundle", "fallback_in_memory", "injected"]
+
+
+def parse_allowed_origins(raw_origins: str | None = None) -> list[str]:
+    """Resolve CORS allowed origins from explicit string, env var, or local Vite defaults."""
+    raw = raw_origins if raw_origins is not None else os.environ.get(ALLOWED_ORIGINS_ENV_VAR, "")
+    parsed = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return parsed if parsed else list(DEFAULT_ALLOWED_ORIGINS)
 
 
 class ScoreRequest(BaseModel):
@@ -68,7 +92,12 @@ class ScoreRequest(BaseModel):
     @classmethod
     def _reject_leakage_keys(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            leaks = detect_leakage_columns(str(k) for k in data.keys())
+            non_override_keys = [
+                str(k)
+                for k in data.keys()
+                if str(k).strip().lower() not in ALLOWED_COST_OVERRIDE_KEYS
+            ]
+            leaks = detect_leakage_columns(non_override_keys)
             if leaks:
                 raise ValueError(
                     f"Post-authorization leakage columns rejected at scoring time: {leaks}"
@@ -312,9 +341,17 @@ def load_or_build_scoring_service(
 def create_app(
     service: ScoringService | None = None,
     bundle_path: Path | None = None,
+    metrics_path: Path | None = None,
+    allowed_origins: list[str] | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app with startup lifespan preloading for /health and /score."""
+    """Create the FastAPI app with CORS, lifespan preloading, /health, /metrics, and /score."""
     resolved_bundle_path = bundle_path if bundle_path is not None else DEFAULT_MODEL_BUNDLE_PATH
+    resolved_metrics_path = (
+        metrics_path if metrics_path is not None else DEFAULT_METRICS_ARTIFACT_PATH
+    )
+    cors_origins = (
+        list(allowed_origins) if allowed_origins is not None else parse_allowed_origins()
+    )
 
     @asynccontextmanager
     async def lifespan(api_app: FastAPI) -> AsyncIterator[None]:
@@ -332,9 +369,17 @@ def create_app(
         version="0.1.0",
         description=(
             "Pre-authorization calibrated fraud probability scoring, exact expected-cost "
-            "3-way triage routing, and local TreeSHAP reason codes."
+            "3-way triage routing, policy metrics, and local TreeSHAP reason codes."
         ),
         lifespan=lifespan,
+    )
+
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
     )
 
     def _resolve_service() -> tuple[ScoringService, ModelSource]:
@@ -368,6 +413,18 @@ def create_app(
             is_synthetic_model=svc.metadata.is_synthetic,
             model_source=source,
         )
+
+    @api.get("/metrics")
+    def metrics() -> dict[str, Any]:
+        if not resolved_metrics_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Metrics artifact not found at {resolved_metrics_path}",
+            )
+        payload = json.loads(resolved_metrics_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=500, detail="Malformed metrics artifact JSON.")
+        return payload
 
     @api.post("/score", response_model=ScoreResponse)
     def score(payload: ScoreRequest) -> ScoreResponse:

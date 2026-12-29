@@ -38,7 +38,7 @@ jobs:
           git diff --exit-code artifacts/metrics_and_policy.json
           test -z "$(git status --porcelain artifacts/)"
 
-      - name: Live FastAPI /health HTTP 200 check
+      - name: Live FastAPI /health and /metrics HTTP 200 check
         run: |
           uvicorn src.api:app --host 127.0.0.1 --port 8000 &
           API_PID=$!
@@ -50,6 +50,9 @@ jobs:
               echo "FastAPI health check passed: HTTP ${STATUS}"
               echo "${BODY}" | head -n 1
               echo "${BODY}" | grep -q '"model_source":"serialized_bundle"'
+              METRICS_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/metrics)
+              echo "FastAPI metrics check: HTTP ${METRICS_STATUS}"
+              test "${METRICS_STATUS}" = "200"
               exit 0
             fi
             sleep 1
@@ -57,22 +60,13 @@ jobs:
           echo "FastAPI health check failed to return HTTP 200"
           exit 1
 
-      - name: Live Streamlit /_stcore/health HTTP 200 check
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build React + TypeScript frontend
+        working-directory: frontend
         run: |
-          streamlit run app/streamlit_app.py \
-            --server.headless=true \
-            --server.port=8501 \
-            --server.address=127.0.0.1 \
-            --browser.gatherUsageStats=false &
-          SERVER_PID=$!
-          trap "kill ${SERVER_PID} 2>/dev/null || true" EXIT
-          for i in $(seq 1 30); do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8501/_stcore/health || true)
-            if [ "${STATUS}" = "200" ]; then
-              echo "Streamlit health check passed: HTTP ${STATUS}"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Streamlit health check failed to return HTTP 200"
-          exit 1
+          npm ci
+          npm run build

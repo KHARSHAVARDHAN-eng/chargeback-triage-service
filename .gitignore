@@ -18,6 +18,11 @@ dist/
 .coverage
 htmlcov/
 
+# Frontend build artifacts & dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
 # Local external benchmark data, binary model bundles & scratch outputs
 data/
 artifacts/external_benchmark.json

@@ -9,14 +9,13 @@ import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
-from streamlit.testing.v1 import AppTest
 
 from src.adapters import (
     ProxyCostConfig,
     adapt_ieee_cis_df,
     adapt_ulb_creditcard_df,
 )
-from src.api import ScoringService, create_app, save_model_bundle
+from src.api import ScoringService, create_app, parse_allowed_origins, save_model_bundle
 from src.data import (
     ID_COLUMN,
     PRE_AUTH_FEATURE_COLUMNS,
@@ -492,30 +491,7 @@ def test_pipeline_artifact_byte_for_byte_determinism(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. Streamlit AppTest smoke test
-# ---------------------------------------------------------------------------
-
-
-def test_streamlit_console_smoke_and_slider_interaction() -> None:
-    app_path = Path(__file__).resolve().parents[1] / "app" / "streamlit_app.py"
-    at = AppTest.from_file(str(app_path), default_timeout=45)
-    at.run()
-    assert not at.exception
-
-    warning_texts = [w.value for w in at.warning]
-    assert any("SYNTHETIC DATA MODE (is_synthetic=True)" in txt for txt in warning_texts)
-
-    # Verify sliders exist and live recomputation works when review_cost increases sharply
-    review_slider = at.sidebar.slider(key="review_cost")
-    review_slider.set_value(40.0).run()
-    assert not at.exception
-
-    # Verify KPI metrics rendered
-    assert len(at.metric) >= 5
-
-
-# ---------------------------------------------------------------------------
-# 9. Hybrid external benchmark adapters (IEEE-CIS, ULB, generic) tests
+# 8. Hybrid external benchmark adapters (IEEE-CIS, ULB, generic) tests
 # ---------------------------------------------------------------------------
 
 
@@ -916,14 +892,24 @@ def test_fastapi_health_and_score_endpoints(
         assert rc["direction"] in {"increases_risk", "decreases_risk"}
         assert len(rc["reason_code"]) > 10
 
-    # 4. POST /score strictly rejects post-authorization leakage columns with HTTP 422
+    # 4. POST /score accepts explicit policy cost overrides including chargeback_fee
+    override_payload = dict(high_payload)
+    override_payload["chargeback_fee"] = 25.0
+    override_payload["review_cost"] = 8.0
+    override_payload["review_accuracy"] = 0.88
+    override_payload["ltv_loss_multiplier"] = 1.2
+    override_resp = client.post("/score", json=override_payload)
+    assert override_resp.status_code == 200
+    assert override_resp.json()["bucket"] in {"auto_approve", "manual_review", "auto_block"}
+
+    # 5. POST /score strictly rejects post-authorization leakage columns with HTTP 422
     leaky_payload = dict(low_risk_payload)
     leaky_payload["chargeback_date"] = "2025-05-01"
     leak_resp = client.post("/score", json=leaky_payload)
     assert leak_resp.status_code == 422
     assert "leakage" in leak_resp.text.lower()
 
-    # 5. POST /score strictly rejects out-of-bounds values with HTTP 422
+    # 6. POST /score strictly rejects out-of-bounds values with HTTP 422
     bad_payload = dict(low_risk_payload)
     bad_payload["tx_amount"] = -10.0
     bad_resp = client.post("/score", json=bad_payload)
@@ -983,3 +969,64 @@ def test_fastapi_lifespan_preloaded_model_bundle_and_fallback(
         fb_health = fb_client.get("/health")
         assert fb_health.status_code == 200
         assert fb_health.json()["model_source"] == "fallback_in_memory"
+
+
+def test_fastapi_metrics_and_cors_configuration(
+    synthetic_dataset: tuple[pd.DataFrame, object],
+    trained_bundle: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, meta = synthetic_dataset
+    artifacts = trained_bundle["artifacts"]
+    selected_model = getattr(artifacts, "selected_model")
+    service = ScoringService(
+        model=selected_model,
+        explainer=FraudShapExplainer(selected_model),
+        metadata=meta,  # type: ignore[arg-type]
+    )
+
+    # 1. Default CORS origins include Vite localhost:5173 and GET /metrics returns JSON artifact
+    api_app = create_app(service=service, metrics_path=DEFAULT_ARTIFACT_PATH)
+    client = TestClient(api_app)
+    metrics_resp = client.get("/metrics", headers={"Origin": "http://localhost:5173"})
+    assert metrics_resp.status_code == 200
+    assert metrics_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    metrics_body = metrics_resp.json()
+    assert metrics_body["data_summary"]["is_synthetic"] is True
+    assert "calibration_bins_test" in metrics_body
+    assert "policy_comparison_test" in metrics_body
+
+    preflight = client.options(
+        "/score",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+    # 2. Configurable allowed origins via TRIAGE_ALLOWED_ORIGINS env var
+    monkeypatch.setenv(
+        "TRIAGE_ALLOWED_ORIGINS",
+        "https://triage.example.com, http://localhost:5173",
+    )
+    assert parse_allowed_origins() == ["https://triage.example.com", "http://localhost:5173"]
+    custom_app = create_app(service=service, metrics_path=DEFAULT_ARTIFACT_PATH)
+    custom_client = TestClient(custom_app)
+    custom_resp = custom_client.get(
+        "/metrics", headers={"Origin": "https://triage.example.com"}
+    )
+    assert custom_resp.status_code == 200
+    assert (
+        custom_resp.headers.get("access-control-allow-origin")
+        == "https://triage.example.com"
+    )
+
+    # 3. Missing metrics artifact returns HTTP 404
+    missing_metrics_app = create_app(
+        service=service, metrics_path=tmp_path / "missing_metrics.json"
+    )
+    missing_resp = TestClient(missing_metrics_app).get("/metrics")
+    assert missing_resp.status_code == 404
