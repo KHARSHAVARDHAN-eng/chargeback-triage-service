@@ -1,4 +1,4 @@
-"""Lightweight FastAPI real-time pre-authorization scoring API (/health, /metrics, /score)."""
+"""Lightweight FastAPI pre-authorization scoring API (/health, /metrics, /score, /score/batch)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from typing import Any, AsyncIterator, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import joblib
 import numpy as np
 import pandas as pd
@@ -37,11 +39,15 @@ from src.triage import (
 
 DEFAULT_MODEL_BUNDLE_PATH = Path("artifacts/model_bundle.joblib")
 DEFAULT_METRICS_ARTIFACT_PATH = Path("artifacts/metrics_and_policy.json")
+DEFAULT_FRONTEND_DIST_DIR = Path("frontend/dist")
 DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 )
 ALLOWED_ORIGINS_ENV_VAR = "TRIAGE_ALLOWED_ORIGINS"
+SERVE_FRONTEND_ENV_VAR = "TRIAGE_SERVE_FRONTEND"
+FRONTEND_DIST_ENV_VAR = "TRIAGE_FRONTEND_DIST_DIR"
+MAX_BATCH_SCORE_SIZE = 500
 ALLOWED_COST_OVERRIDE_KEYS: frozenset[str] = frozenset(
     {
         "chargeback_fee",
@@ -58,6 +64,22 @@ def parse_allowed_origins(raw_origins: str | None = None) -> list[str]:
     raw = raw_origins if raw_origins is not None else os.environ.get(ALLOWED_ORIGINS_ENV_VAR, "")
     parsed = [origin.strip() for origin in raw.split(",") if origin.strip()]
     return parsed if parsed else list(DEFAULT_ALLOWED_ORIGINS)
+
+
+def should_serve_frontend(explicit: bool | None = None) -> bool:
+    """Return True when FastAPI should serve the built static React bundle."""
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get(SERVE_FRONTEND_ENV_VAR, "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def resolve_frontend_dist_dir(explicit: Path | None = None) -> Path:
+    """Resolve path to built Vite static assets directory."""
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get(FRONTEND_DIST_ENV_VAR, "").strip()
+    return Path(raw) if raw else DEFAULT_FRONTEND_DIST_DIR
 
 
 class ScoreRequest(BaseModel):
@@ -161,6 +183,52 @@ class ScoreResponse(BaseModel):
     thresholds: ThresholdsOut
     top_5_reason_codes: list[ReasonCodeOut]
     is_synthetic_model: bool
+
+
+class BatchScoreRequest(BaseModel):
+    """Batch pre-authorization scoring payload (1 to 500 transactions)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transactions: list[ScoreRequest] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_BATCH_SCORE_SIZE,
+    )
+
+
+class BucketCountsOut(BaseModel):
+    """Per-bucket routing counts for a scored transaction batch."""
+
+    auto_approve: int
+    manual_review: int
+    auto_block: int
+
+
+class BatchSummaryOut(BaseModel):
+    """Aggregate routing and expected-cost summary for a scored batch."""
+
+    total_transactions: int
+    bucket_counts: BucketCountsOut
+    mean_calibrated_fraud_prob: float
+    total_expected_cost: float
+
+
+class BatchScoreResponse(BaseModel):
+    """Real-time batch scoring response with summary and per-order routing + SHAP."""
+
+    summary: BatchSummaryOut
+    results: list[ScoreResponse]
+    is_synthetic_model: bool
+
+
+def _chosen_expected_cost(res: ScoreResponse) -> float:
+    """Return the expected dollar cost of the action chosen for a scored order."""
+    if res.bucket == "auto_approve":
+        return res.expected_costs.auto_approve
+    if res.bucket == "manual_review":
+        return res.expected_costs.manual_review
+    return res.expected_costs.auto_block
 
 
 class HealthResponse(BaseModel):
@@ -268,6 +336,29 @@ class ScoringService:
             is_synthetic_model=self.metadata.is_synthetic,
         )
 
+    def score_batch(self, request: BatchScoreRequest) -> BatchScoreResponse:
+        """Score a batch of pre-authorization orders with summary and per-order SHAP."""
+        results = [self.score_transaction(tx) for tx in request.transactions]
+        n_approve = sum(1 for r in results if r.bucket == "auto_approve")
+        n_review = sum(1 for r in results if r.bucket == "manual_review")
+        n_block = sum(1 for r in results if r.bucket == "auto_block")
+        mean_prob = sum(r.calibrated_fraud_prob for r in results) / len(results)
+        total_cost = sum(_chosen_expected_cost(r) for r in results)
+        return BatchScoreResponse(
+            summary=BatchSummaryOut(
+                total_transactions=len(results),
+                bucket_counts=BucketCountsOut(
+                    auto_approve=n_approve,
+                    manual_review=n_review,
+                    auto_block=n_block,
+                ),
+                mean_calibrated_fraud_prob=round(mean_prob, 6),
+                total_expected_cost=round(total_cost, 2),
+            ),
+            results=results,
+            is_synthetic_model=self.metadata.is_synthetic,
+        )
+
 
 def save_model_bundle(
     model: CalibratedRiskModel,
@@ -343,8 +434,10 @@ def create_app(
     bundle_path: Path | None = None,
     metrics_path: Path | None = None,
     allowed_origins: list[str] | None = None,
+    serve_frontend: bool | None = None,
+    frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app with CORS, lifespan preloading, /health, /metrics, and /score."""
+    """Create the FastAPI app with CORS, lifespan preloading, scoring routes, and optional SPA."""
     resolved_bundle_path = bundle_path if bundle_path is not None else DEFAULT_MODEL_BUNDLE_PATH
     resolved_metrics_path = (
         metrics_path if metrics_path is not None else DEFAULT_METRICS_ARTIFACT_PATH
@@ -352,6 +445,8 @@ def create_app(
     cors_origins = (
         list(allowed_origins) if allowed_origins is not None else parse_allowed_origins()
     )
+    resolved_serve_frontend = should_serve_frontend(serve_frontend)
+    resolved_frontend_dir = resolve_frontend_dist_dir(frontend_dist_dir)
 
     @asynccontextmanager
     async def lifespan(api_app: FastAPI) -> AsyncIterator[None]:
@@ -430,6 +525,26 @@ def create_app(
     def score(payload: ScoreRequest) -> ScoreResponse:
         svc, _ = _resolve_service()
         return svc.score_transaction(payload)
+
+    @api.post("/score/batch", response_model=BatchScoreResponse)
+    def score_batch(payload: BatchScoreRequest) -> BatchScoreResponse:
+        svc, _ = _resolve_service()
+        return svc.score_batch(payload)
+
+    if resolved_serve_frontend:
+        index_html = resolved_frontend_dir / "index.html"
+        assets_dir = resolved_frontend_dir / "assets"
+        if index_html.is_file():
+            if assets_dir.is_dir():
+                api.mount(
+                    "/assets",
+                    StaticFiles(directory=str(assets_dir)),
+                    name="frontend-assets",
+                )
+
+            @api.get("/", include_in_schema=False)
+            def serve_frontend_index() -> FileResponse:
+                return FileResponse(index_html)
 
     return api
 

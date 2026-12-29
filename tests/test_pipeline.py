@@ -1030,3 +1030,144 @@ def test_fastapi_metrics_and_cors_configuration(
     )
     missing_resp = TestClient(missing_metrics_app).get("/metrics")
     assert missing_resp.status_code == 404
+
+
+def test_fastapi_batch_score_endpoint(
+    synthetic_dataset: tuple[pd.DataFrame, object],
+    trained_bundle: dict[str, object],
+) -> None:
+    _, meta = synthetic_dataset
+    splits = trained_bundle["splits"]
+    artifacts = trained_bundle["artifacts"]
+    selected_model = getattr(artifacts, "selected_model")
+    test_df = getattr(splits, "test")
+
+    service = ScoringService(
+        model=selected_model,
+        explainer=FraudShapExplainer(selected_model),
+        metadata=meta,  # type: ignore[arg-type]
+    )
+    client = TestClient(create_app(service=service))
+
+    low_risk = {
+        "transaction_id": "TX-BATCH-SAFE",
+        "tx_amount": 45.0,
+        "tx_hour": 14,
+        "account_age_days": 540,
+        "velocity_1h": 0,
+        "velocity_24h": 1,
+        "avg_amount_30d": 50.0,
+        "amount_vs_avg_ratio": 0.9,
+        "shipping_billing_mismatch": 0,
+        "device_reuse_count": 0,
+        "is_digital_goods": 0,
+        "prior_chargebacks": 0,
+        "country_risk_score": 0.05,
+        "estimated_margin": 15.0,
+        "estimated_ltv_loss": 120.0,
+        "shipping_cost": 6.0,
+    }
+    high_row = test_df.loc[test_df[ID_COLUMN] == "TX-009291"].iloc[0]
+    high_risk = {
+        "transaction_id": str(high_row[ID_COLUMN]),
+        **{col: float(high_row[col]) for col in PRE_AUTH_FEATURE_COLUMNS},
+        "tx_hour": int(high_row["tx_hour"]),
+        "shipping_billing_mismatch": int(high_row["shipping_billing_mismatch"]),
+        "is_digital_goods": int(high_row["is_digital_goods"]),
+        "shipping_cost": float(high_row["shipping_cost"]),
+    }
+    high_override = dict(high_risk)
+    high_override["transaction_id"] = "TX-BATCH-OVERRIDE"
+    high_override["ltv_loss_multiplier"] = 1.5
+
+    # 1. Valid multi-order batch scoring
+    resp = client.post(
+        "/score/batch",
+        json={"transactions": [low_risk, high_risk, high_override]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["is_synthetic_model"] is True
+    assert body["summary"]["total_transactions"] == 3
+    counts = body["summary"]["bucket_counts"]
+    assert counts["auto_approve"] + counts["manual_review"] + counts["auto_block"] == 3
+    assert counts["auto_approve"] >= 1
+    assert len(body["results"]) == 3
+
+    # Verify exact parity with single-order /score
+    single_high = client.post("/score", json=high_risk).json()
+    batch_high = body["results"][1]
+    assert batch_high["transaction_id"] == single_high["transaction_id"]
+    assert batch_high["calibrated_fraud_prob"] == single_high["calibrated_fraud_prob"]
+    assert batch_high["bucket"] == single_high["bucket"]
+    assert len(batch_high["top_5_reason_codes"]) == 5
+
+    # Verify summary aggregation math
+    mean_prob = sum(r["calibrated_fraud_prob"] for r in body["results"]) / 3.0
+    assert body["summary"]["mean_calibrated_fraud_prob"] == pytest.approx(mean_prob, abs=1e-5)
+    expected_total = sum(r["expected_costs"][r["bucket"]] for r in body["results"])
+    assert body["summary"]["total_expected_cost"] == pytest.approx(expected_total, abs=0.02)
+
+    # 2. Reject empty batch with HTTP 422
+    empty_resp = client.post("/score/batch", json={"transactions": []})
+    assert empty_resp.status_code == 422
+
+    # 3. Reject batch containing post-authorization leakage column with HTTP 422
+    leaky_row = dict(low_risk)
+    leaky_row["chargeback_date"] = "2025-05-01"
+    leaky_resp = client.post("/score/batch", json={"transactions": [low_risk, leaky_row]})
+    assert leaky_resp.status_code == 422
+    assert "leakage" in leaky_resp.text.lower()
+
+
+def test_fastapi_optional_static_frontend_serving(
+    synthetic_dataset: tuple[pd.DataFrame, object],
+    trained_bundle: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, meta = synthetic_dataset
+    artifacts = trained_bundle["artifacts"]
+    selected_model = getattr(artifacts, "selected_model")
+    service = ScoringService(
+        model=selected_model,
+        explainer=FraudShapExplainer(selected_model),
+        metadata=meta,  # type: ignore[arg-type]
+    )
+
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>Triage SPA</body></html>", encoding="utf-8")
+    (assets_dir / "bundle.js").write_text("console.log('ok');", encoding="utf-8")
+
+    # 1. Disabled by default: GET / returns 404
+    monkeypatch.delenv("TRIAGE_SERVE_FRONTEND", raising=False)
+    default_client = TestClient(
+        create_app(
+            service=service,
+            metrics_path=DEFAULT_ARTIFACT_PATH,
+            frontend_dist_dir=dist_dir,
+        )
+    )
+    assert default_client.get("/").status_code == 404
+
+    # 2. Enabled via TRIAGE_SERVE_FRONTEND=true: serves index.html & /assets while API stays intact
+    monkeypatch.setenv("TRIAGE_SERVE_FRONTEND", "true")
+    spa_client = TestClient(
+        create_app(
+            service=service,
+            metrics_path=DEFAULT_ARTIFACT_PATH,
+            frontend_dist_dir=dist_dir,
+        )
+    )
+    root_resp = spa_client.get("/")
+    assert root_resp.status_code == 200
+    assert "Triage SPA" in root_resp.text
+
+    asset_resp = spa_client.get("/assets/bundle.js")
+    assert asset_resp.status_code == 200
+    assert "console.log('ok');" in asset_resp.text
+
+    assert spa_client.get("/health").status_code == 200
+    assert spa_client.get("/metrics").status_code == 200

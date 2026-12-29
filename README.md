@@ -54,17 +54,22 @@ chargeback-triage-service/
 │   ├── adapters.py      # Strictly causal IEEE-CIS and ULB Credit Card adapters with explicit proxy cost labeling
 │   ├── triage.py        # LightGBM (class-balanced) + Logistic Regression, val OOF Platt/Isotonic calibration, exact 3-way cost router
 │   ├── explain.py       # TreeSHAP local attributions -> top-5 plain-English reason codes per flagged transaction
-│   ├── api.py           # FastAPI real-time API (/health, /metrics, /score) with CORS, lifespan bundle loading, & leakage rejection
+│   ├── api.py           # FastAPI API (/health, /metrics, /score, /score/batch), CORS, optional SPA static serving
 │   └── run_pipeline.py  # Deterministic runner supporting default synthetic mode or --input-csv --adapter {ieee_cis,ulb,generic}
 ├── frontend/
-│   ├── src/components/  # React + TypeScript + pure CSS UI: PolicyOverview, CalibrationAndCostCharts, LiveOrderScorer
-│   ├── src/api.ts       # Typed fetch client wired to FastAPI /health, /metrics, /score
+│   ├── src/components/  # React + TypeScript + CSS UI: PolicyOverview, FlaggedSamplesPanel, CalibrationAndCostCharts, LiveOrderScorer
+│   ├── src/api.ts       # Typed fetch client wired to FastAPI /health, /metrics, /score, /score/batch
+│   ├── src/csvBatch.ts  # Pre-auth CSV parser & leakage guard for batch scoring preview
+│   ├── tests/           # Zero-bloat esbuild + node:test React SSR & CSV parser test suite
 │   └── package.json     # Lean Vite + React + TypeScript setup (zero heavy UI framework bloat)
 ├── tests/
-│   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, CLI errors, FastAPI/CORS/lifespan, cost math, SHAP
+│   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, CLI errors, FastAPI/batch/CORS/SPA, cost math, SHAP
 ├── artifacts/
 │   └── metrics_and_policy.json  # Deterministic machine-independent evaluation artifact
-└── .github/workflows/ci.yml     # Python 3.11 + Node 22 CI: pytest, mypy, flake8, determinism, live FastAPI check, Vite build
+├── Dockerfile           # Multi-stage Node 22 + Python 3.11 container serving FastAPI + built frontend/dist
+├── render.yaml          # Render Blueprint single-container Docker deployment config
+├── railway.json         # Railway Docker deployment config with /health check
+└── .github/workflows/ci.yml     # Python 3.11 + Node 22 CI: pytest, mypy, flake8, determinism, live API check, frontend tests & build
 ```
 
 ### Hybrid Data Strategy
@@ -131,7 +136,7 @@ Under default cost assumptions, exact 3-way expected-cost triage cuts total real
 - **Synthetic-data caveats (`is_synthetic=True`):**
   - The synthetic transaction stream is stationary over 90 days and does not simulate production non-stationarity (seasonal promo spikes, emerging fraud rings, issuer BIN rule shifts, or adversarial label delay where chargebacks arrive 30–90 days post-checkout).
   - Realized manual review evaluation treats `review_accuracy` as a symmetric, constant scalar (`0.85`) and `estimated_ltv_loss` as known per order; production deployments should calibrate separate fraud-catch / false-decline review rates and estimate churn LTV empirically by customer cohort.
-  - Because `estimated_margin` and `estimated_ltv_loss` are included in the 14 pre-authorization feature columns (both are known pre-auth at checkout), tree splits can use `estimated_margin` as a proxy for `tx_amount × is_digital_goods` in SHAP attributions; teams requiring strict separation of commercial pricing from risk scoring should exclude economics columns from the classifier while retaining them in the expected-cost router.
+  - **Modeling audit — why `estimated_margin` and `estimated_ltv_loss` remain in `PRE_AUTH_FEATURE_COLUMNS`:** Both quantities are known strictly *before* authorization (computed at checkout from SKU gross margin and historical account tenure/AOV) and therefore introduce zero post-authorization label leakage. Retaining them in the 14 pre-auth features preserves genuine commercial-risk interaction signal (e.g., high-margin digital goods combined with account spikes) and keeps the canonical `seed=42` benchmark artifact and verification suite deterministic. Teams whose internal governance requires strict separation between commercial pricing variables and fraud risk scoring can exclude those two columns from the classifier feature list (`train_and_calibrate_models(..., feature_columns=...)`) while keeping them in the expected-cost router (`route_transactions`).
   - All reported dollar savings and classification metrics reflect `is_synthetic=True` (`seed=42`) and must be re-validated on real merchant payment logs (`is_synthetic=False`) before production rollout.
 
 ---
@@ -186,15 +191,15 @@ mypy
 flake8
 ```
 
-### 4. Launch the FastAPI backend (`/health`, `/metrics`, `/score`)
+### 4. Launch the FastAPI backend (`/health`, `/metrics`, `/score`, `/score/batch`)
 
-`python -m src.run_pipeline` pre-serializes a lightweight git-ignored `artifacts/model_bundle.joblib`, which the FastAPI `lifespan` hook loads eagerly at server startup (falling back to in-memory deterministic training only if the bundle is absent). Configure CORS allowed origins via `TRIAGE_ALLOWED_ORIGINS` (defaults to `http://localhost:5173,http://127.0.0.1:5173`):
+`python -m src.run_pipeline` pre-serializes a lightweight git-ignored `artifacts/model_bundle.joblib`, which the FastAPI `lifespan` hook loads eagerly at server startup (falling back to in-memory deterministic training only if the bundle is absent). Configure CORS allowed origins via `TRIAGE_ALLOWED_ORIGINS` (defaults to `http://localhost:5173,http://127.0.0.1:5173`), or set `TRIAGE_SERVE_FRONTEND=true` to serve the built `frontend/dist` bundle directly from FastAPI on `/`:
 
 ```bash
 uvicorn src.api:app --host 127.0.0.1 --port 8000
 ```
 
-Verify liveness, metrics artifact, and live order scoring:
+Verify liveness, metrics artifact, single-order scoring, and batch scoring:
 
 ```bash
 curl -i http://127.0.0.1:8000/health
@@ -220,24 +225,66 @@ curl -s -X POST http://127.0.0.1:8000/score \
     "estimated_ltv_loss": 95.0,
     "shipping_cost": 9.37
   }'
+
+curl -s -X POST http://127.0.0.1:8000/score/batch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "transactions": [
+      {
+        "transaction_id": "TX-BATCH-001",
+        "tx_amount": 48.50,
+        "tx_hour": 14,
+        "account_age_days": 540,
+        "velocity_1h": 0,
+        "velocity_24h": 1,
+        "avg_amount_30d": 52.0,
+        "amount_vs_avg_ratio": 0.93,
+        "shipping_billing_mismatch": 0,
+        "device_reuse_count": 0,
+        "is_digital_goods": 0,
+        "prior_chargebacks": 0,
+        "country_risk_score": 0.06,
+        "estimated_margin": 16.50,
+        "estimated_ltv_loss": 135.0,
+        "shipping_cost": 6.16
+      }
+    ]
+  }'
 ```
 
-### 5. Launch the React + CSS frontend (`frontend/`)
+### 5. Launch & test the React + CSS frontend (`frontend/`)
 
 ```bash
 cd frontend
 npm install
+npm run typecheck
+npm test
 npm run dev
 ```
 
-Open `http://localhost:5173` (set `VITE_API_BASE_URL` if the FastAPI backend is hosted on a different origin). To build a production static bundle:
+Open `http://localhost:5173` (set `VITE_API_BASE_URL` if the FastAPI backend is hosted on a different origin; when served from the same FastAPI container with `TRIAGE_SERVE_FRONTEND=true`, the UI automatically uses same-origin relative URLs). To build a production static bundle:
 
 ```bash
 cd frontend
 npm run build
 ```
 
-### 6. External Benchmark Reproduction Steps (IEEE-CIS / ULB)
+### 6. Single-Container Deployment (Docker, Render, Railway)
+
+The multi-stage [`Dockerfile`](Dockerfile) builds `frontend/dist`, installs the Python package, pre-serializes `artifacts/model_bundle.joblib`, and launches FastAPI with `TRIAGE_SERVE_FRONTEND=true` serving both the UI (`/`) and API (`/health`, `/metrics`, `/score`, `/score/batch`) on `${PORT:-8000}`:
+
+```bash
+# Local Docker build & run
+docker build -t chargeback-triage-service .
+docker run --rm -p 8000:8000 chargeback-triage-service
+# Open http://127.0.0.1:8000
+```
+
+- **Render:** Connect the GitHub repository in the Render dashboard using the included [`render.yaml`](render.yaml) Blueprint (Docker runtime, `/health` check, `TRIAGE_SERVE_FRONTEND=true`).
+- **Railway:** Create a new service from the GitHub repository; Railway automatically detects [`railway.json`](railway.json) and [`Dockerfile`](Dockerfile) and binds to Railway's injected `$PORT`.
+- **Split hosting (optional):** Deploy `frontend/dist` to any static host with `VITE_API_BASE_URL=https://<api-host>` and configure `TRIAGE_ALLOWED_ORIGINS=https://<frontend-host>` on the FastAPI service.
+
+### 7. External Benchmark Reproduction Steps (IEEE-CIS / ULB)
 
 No third-party benchmark CSVs are committed to this repository. To run locally against public Kaggle benchmarks (keeping `artifacts/metrics_and_policy.json` untouched):
 

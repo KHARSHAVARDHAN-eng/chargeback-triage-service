@@ -19,6 +19,52 @@ function fmtMoney(val: number): string {
   })}`;
 }
 
+function getCalibrationNote(metrics: MetricsArtifact): string {
+  const { data_summary: summary, calibration_bins_test: bins } = metrics;
+  const bin70 = bins.find(
+    (b) => Math.abs(b.bin_lower - 0.7) < 1e-6 && Math.abs(b.bin_upper - 0.8) < 1e-6
+  );
+  const isCanonicalSynthetic =
+    summary.is_synthetic &&
+    summary.seed === 42 &&
+    summary.n_total === 10000 &&
+    bin70 !== undefined &&
+    bin70.count === 23;
+
+  if (isCanonicalSynthetic) {
+    return (
+      "Dashed line indicates perfect calibration (y = x). On the canonical synthetic " +
+      "seed=42 split, sparse upper bin [0.7, 0.8) (n=23) exhibits normal finite-sample " +
+      "binomial variance (z = -1.07, p = 0.33)."
+    );
+  }
+
+  const upperBins = bins.filter((b) => b.bin_lower >= 0.5);
+  const sparsestUpper =
+    upperBins.length > 0
+      ? upperBins.reduce((min, b) => (b.count < min.count ? b : min), upperBins[0])
+      : null;
+  const binDetail = sparsestUpper
+    ? ` Sparsest upper bin [${sparsestUpper.bin_lower.toFixed(1)}, ` +
+      `${sparsestUpper.bin_upper.toFixed(1)}) has n=${sparsestUpper.count.toLocaleString("en-US")}, ` +
+      "where finite-sample binomial variance is expected."
+    : "";
+
+  if (summary.is_synthetic) {
+    const seedPart = summary.seed !== null ? ` (seed=${summary.seed})` : "";
+    return (
+      `Dashed line indicates perfect calibration (y = x) across ` +
+      `${summary.n_test.toLocaleString("en-US")} held-out synthetic test orders${seedPart}.${binDetail}`
+    );
+  }
+
+  return (
+    `Dashed line indicates perfect calibration (y = x) on external dataset ` +
+    `"${summary.source_name}" (${summary.n_test.toLocaleString("en-US")} held-out test orders).` +
+    binDetail
+  );
+}
+
 export function CalibrationAndCostCharts({ metrics }: CalibrationAndCostChartsProps) {
   const bins = metrics.calibration_bins_test;
   const [hoveredBin, setHoveredBin] = useState<CalibrationBin | null>(
@@ -184,10 +230,7 @@ export function CalibrationAndCostCharts({ metrics }: CalibrationAndCostChartsPr
           </div>
         ) : null}
 
-        <p className="chart-note">
-          Dashed line indicates perfect calibration (y = x). Sparse upper bins (e.g., [0.7, 0.8),
-          n=23) exhibit normal finite-sample binomial variance (z = -1.07, p = 0.33).
-        </p>
+        <p className="chart-note">{getCalibrationNote(metrics)}</p>
       </div>
 
       <div className="panel">

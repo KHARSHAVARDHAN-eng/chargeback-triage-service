@@ -1,6 +1,12 @@
-import { useEffect, useState } from "react";
-import { scoreOrder } from "../api";
-import type { ScoreRequest, ScoreResponse, TriageBucket } from "../types";
+import { useEffect, useState, type ChangeEvent } from "react";
+import { scoreBatch, scoreOrder } from "../api";
+import { parseBatchCsv, SAMPLE_BATCH_CSV } from "../csvBatch";
+import type {
+  BatchScoreResponse,
+  ScoreRequest,
+  ScoreResponse,
+  TriageBucket,
+} from "../types";
 
 const PRESETS: Record<string, { label: string; payload: ScoreRequest }> = {
   safe: {
@@ -105,6 +111,11 @@ export function LiveOrderScorer() {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [batchResult, setBatchResult] = useState<BatchScoreResponse | null>(null);
+  const [batchSourceName, setBatchSourceName] = useState<string | null>(null);
+  const [batchLoading, setBatchLoading] = useState<boolean>(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+
   async function runScore(payload: ScoreRequest): Promise<void> {
     setLoading(true);
     setError(null);
@@ -116,6 +127,35 @@ export function LiveOrderScorer() {
     } finally {
       setLoading(false);
     }
+  }
+
+  async function runBatchCsvText(csvText: string, sourceLabel: string): Promise<void> {
+    setBatchLoading(true);
+    setBatchError(null);
+    setBatchSourceName(sourceLabel);
+    try {
+      const transactions = parseBatchCsv(csvText, {
+        chargeback_fee: form.chargeback_fee,
+        review_cost: form.review_cost,
+        review_accuracy: form.review_accuracy,
+        ltv_loss_multiplier: form.ltv_loss_multiplier,
+      });
+      const scored = await scoreBatch({ transactions });
+      setBatchResult(scored);
+    } catch (err) {
+      setBatchResult(null);
+      setBatchError(err instanceof Error ? err.message : "Failed to score CSV batch");
+    } finally {
+      setBatchLoading(false);
+    }
+  }
+
+  async function handleCsvUpload(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const text = await file.text();
+    await runBatchCsvText(text, file.name);
   }
 
   useEffect(() => {
@@ -139,7 +179,8 @@ export function LiveOrderScorer() {
     : 1;
 
   return (
-    <section className="scorer-layout">
+    <>
+      <section className="scorer-layout">
       <div className="panel">
         <div className="panel-header">
           <div>
@@ -368,7 +409,7 @@ export function LiveOrderScorer() {
           </div>
 
           <div className="form-section-title">Asymmetric Policy Overrides</div>
-          <div className="form-grid">
+          <div className="form-grid form-grid-4">
             <div className="field">
               <label htmlFor="chargeback_fee">Chargeback Fee ($)</label>
               <input
@@ -401,6 +442,17 @@ export function LiveOrderScorer() {
                 max="1"
                 value={form.review_accuracy ?? 0.85}
                 onChange={(e) => updateNumber("review_accuracy", e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="ltv_loss_multiplier">LTV Loss Multiplier</label>
+              <input
+                id="ltv_loss_multiplier"
+                type="number"
+                step="0.1"
+                min="0"
+                value={form.ltv_loss_multiplier ?? 1.0}
+                onChange={(e) => updateNumber("ltv_loss_multiplier", e.target.value)}
               />
             </div>
           </div>
@@ -518,5 +570,135 @@ export function LiveOrderScorer() {
         )}
       </div>
     </section>
+
+      <section className="panel" aria-label="Batch CSV Upload and Preview">
+        <div className="panel-header">
+          <div>
+            <h2>Batch CSV Upload &amp; Preview</h2>
+            <p>
+              Upload a pre-authorization CSV (up to 500 rows) to score via{" "}
+              <code>POST /score/batch</code> using the current policy override defaults.
+            </p>
+          </div>
+          {batchSourceName ? (
+            <span className="badge badge-accent">{batchSourceName}</span>
+          ) : null}
+        </div>
+
+        <div className="batch-controls">
+          <label className="btn file-input-label" htmlFor="batch_csv_upload">
+            {batchLoading ? "Scoring CSV..." : "Upload Pre-Auth CSV"}
+            <input
+              id="batch_csv_upload"
+              type="file"
+              accept=".csv,text/csv"
+              className="visually-hidden"
+              disabled={batchLoading}
+              onChange={(e) => void handleCsvUpload(e)}
+            />
+          </label>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={batchLoading}
+            onClick={() => void runBatchCsvText(SAMPLE_BATCH_CSV, "sample_3_orders.csv")}
+          >
+            {batchLoading ? "Scoring..." : "Run Sample 3-Order CSV"}
+          </button>
+          {batchResult || batchError ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setBatchResult(null);
+                setBatchError(null);
+                setBatchSourceName(null);
+              }}
+            >
+              Clear Batch
+            </button>
+          ) : null}
+          <span className="banner-meta">
+            Required columns: 14 pre-auth features (post-auth leakage columns rejected).
+          </span>
+        </div>
+
+        {batchError ? <div className="error-box">Batch CSV error: {batchError}</div> : null}
+
+        {batchResult ? (
+          <>
+            <div className="batch-summary-grid tabular">
+              <div className="cost-card">
+                <span className="cost-card-title">Total Scored</span>
+                <span className="cost-card-val">
+                  {batchResult.summary.total_transactions.toLocaleString()}
+                </span>
+              </div>
+              <div className="cost-card">
+                <span className="cost-card-title">Auto-Approve</span>
+                <span className="cost-card-val positive-delta">
+                  {batchResult.summary.bucket_counts.auto_approve.toLocaleString()}
+                </span>
+              </div>
+              <div className="cost-card">
+                <span className="cost-card-title">Manual Review</span>
+                <span className="cost-card-val">
+                  {batchResult.summary.bucket_counts.manual_review.toLocaleString()}
+                </span>
+              </div>
+              <div className="cost-card">
+                <span className="cost-card-title">Auto-Block</span>
+                <span className="cost-card-val negative-delta">
+                  {batchResult.summary.bucket_counts.auto_block.toLocaleString()}
+                </span>
+              </div>
+              <div className="cost-card">
+                <span className="cost-card-title">Mean Fraud Risk</span>
+                <span className="cost-card-val">
+                  {(batchResult.summary.mean_calibrated_fraud_prob * 100).toFixed(2)}%
+                </span>
+              </div>
+              <div className="cost-card">
+                <span className="cost-card-title">Total Expected Cost</span>
+                <span className="cost-card-val">
+                  {fmtMoney(batchResult.summary.total_expected_cost)}
+                </span>
+              </div>
+            </div>
+
+            <div className="table-wrap">
+              <table className="data-table tabular">
+                <thead>
+                  <tr>
+                    <th>Transaction ID</th>
+                    <th className="num">Calibrated Prob</th>
+                    <th>Bucket</th>
+                    <th className="num">Expected Cost</th>
+                    <th>Top TreeSHAP Reason Code</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {batchResult.results.map((item, idx) => (
+                    <tr key={`${item.transaction_id}-${idx}`}>
+                      <td>
+                        <strong>{item.transaction_id}</strong>
+                      </td>
+                      <td className="num">{(item.calibrated_fraud_prob * 100).toFixed(2)}%</td>
+                      <td>
+                        <span className={bucketBadgeClass(item.bucket)}>{item.bucket}</span>
+                      </td>
+                      <td className="num">{fmtMoney(item.expected_costs[item.bucket])}</td>
+                      <td className="batch-reason-cell">
+                        {item.top_5_reason_codes[0]?.reason_code ?? "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : null}
+      </section>
+    </>
   );
 }

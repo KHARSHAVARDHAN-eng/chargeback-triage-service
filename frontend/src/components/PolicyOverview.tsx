@@ -1,4 +1,5 @@
 import type { MetricsArtifact } from "../types";
+import { FlaggedSamplesPanel } from "./FlaggedSamplesPanel";
 
 interface PolicyOverviewProps {
   metrics: MetricsArtifact;
@@ -37,6 +38,9 @@ export function PolicyOverview({ metrics }: PolicyOverviewProps) {
     naive.total_net_cost > 0
       ? ((naive.total_net_cost - p3.total_net_cost) / naive.total_net_cost) * 100
       : 0;
+  const proxyEntries = summary.proxy_cost_labels
+    ? Object.entries(summary.proxy_cost_labels)
+    : [];
 
   return (
     <>
@@ -54,6 +58,9 @@ export function PolicyOverview({ metrics }: PolicyOverviewProps) {
               EXTERNAL DATA MODE (is_synthetic=False)
             </span>
           )}
+          {summary.adapter ? (
+            <span className="badge badge-accent">Adapter: {summary.adapter}</span>
+          ) : null}
           <span className="banner-meta tabular">
             {summary.n_total.toLocaleString()} orders ({summary.n_train.toLocaleString()} train /{" "}
             {summary.n_val.toLocaleString()} val / {summary.n_test.toLocaleString()} test) ·{" "}
@@ -66,6 +73,27 @@ export function PolicyOverview({ metrics }: PolicyOverviewProps) {
           {summary.split_boundaries.test_end.slice(0, 10)}
         </span>
       </section>
+
+      {summary.cost_assumptions_are_proxies ? (
+        <section className="proxy-warning" aria-label="Proxy cost assumptions warning">
+          <div className="proxy-warning-head">
+            <span className="badge badge-warn">PROXY COST ASSUMPTIONS</span>
+            <span className="banner-meta">
+              Public benchmark logs lack audited merchant gross margin and false-decline LTV loss.
+              Dollar savings below reflect configured proxy multipliers rather than audited P&amp;L.
+            </span>
+          </div>
+          {proxyEntries.length > 0 ? (
+            <ul className="proxy-label-list tabular">
+              {proxyEntries.map(([col, label]) => (
+                <li key={col}>
+                  <code>{col}</code>: {label}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
 
       <section className="kpi-grid" aria-label="3-Way Triage Key Metrics">
         <div className="kpi-card accent-sky">
@@ -234,6 +262,8 @@ export function PolicyOverview({ metrics }: PolicyOverviewProps) {
           </table>
         </div>
       </section>
+
+      <FlaggedSamplesPanel samples={metrics.sample_flagged_explanations} />
     </>
   );
 }

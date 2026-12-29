@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: chargeback-triage-service
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TRIAGE_SERVE_FRONTEND
+        value: "true"

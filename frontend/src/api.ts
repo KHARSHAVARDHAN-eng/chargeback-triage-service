@@ -1,4 +1,6 @@
 import type {
+  BatchScoreRequest,
+  BatchScoreResponse,
   HealthResponse,
   MetricsArtifact,
   ScoreRequest,
@@ -6,10 +8,35 @@ import type {
 } from "./types";
 
 const RAW_BASE = import.meta.env.VITE_API_BASE_URL as string | undefined;
-export const API_BASE_URL = (RAW_BASE?.trim() || "http://127.0.0.1:8000").replace(
-  /\/+$/,
-  ""
+
+export function resolveApiBaseUrl(
+  rawBase?: string,
+  loc?: { protocol?: string; port?: string }
+): string {
+  const trimmed = rawBase?.trim();
+  if (trimmed) {
+    if (trimmed === "/" || trimmed.toLowerCase() === "same-origin") {
+      return "";
+    }
+    return trimmed.replace(/\/+$/, "");
+  }
+  if (
+    loc &&
+    typeof loc.protocol === "string" &&
+    loc.protocol.startsWith("http") &&
+    loc.port !== "5173" &&
+    loc.port !== "4173"
+  ) {
+    return "";
+  }
+  return "http://127.0.0.1:8000";
+}
+
+export const API_BASE_URL = resolveApiBaseUrl(
+  RAW_BASE,
+  typeof window !== "undefined" ? window.location : undefined
 );
+export const API_BASE_DISPLAY = API_BASE_URL || "(same-origin)";
 
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   if (!response.ok) {
@@ -58,4 +85,18 @@ export async function scoreOrder(payload: ScoreRequest): Promise<ScoreResponse> 
     body: JSON.stringify(payload),
   });
   return parseJsonOrThrow<ScoreResponse>(res);
+}
+
+export async function scoreBatch(
+  payload: BatchScoreRequest
+): Promise<BatchScoreResponse> {
+  const res = await fetch(`${API_BASE_URL}/score/batch`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<BatchScoreResponse>(res);
 }

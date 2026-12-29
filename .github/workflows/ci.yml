@@ -38,7 +38,7 @@ jobs:
           git diff --exit-code artifacts/metrics_and_policy.json
           test -z "$(git status --porcelain artifacts/)"
 
-      - name: Live FastAPI /health and /metrics HTTP 200 check
+      - name: Live FastAPI /health, /metrics, and /score/batch HTTP 200 check
         run: |
           uvicorn src.api:app --host 127.0.0.1 --port 8000 &
           API_PID=$!
@@ -53,6 +53,11 @@ jobs:
               METRICS_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/metrics)
               echo "FastAPI metrics check: HTTP ${METRICS_STATUS}"
               test "${METRICS_STATUS}" = "200"
+              BATCH_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8000/score/batch \
+                -H "Content-Type: application/json" \
+                -d '{"transactions":[{"transaction_id":"CI-BATCH-1","tx_amount":48.5,"tx_hour":14,"account_age_days":540,"velocity_1h":0,"velocity_24h":1,"avg_amount_30d":52.0,"amount_vs_avg_ratio":0.93,"shipping_billing_mismatch":0,"device_reuse_count":0,"is_digital_goods":0,"prior_chargebacks":0,"country_risk_score":0.06,"estimated_margin":16.5,"estimated_ltv_loss":135.0,"shipping_cost":6.16}]}')
+              echo "FastAPI batch score check: HTTP ${BATCH_STATUS}"
+              test "${BATCH_STATUS}" = "200"
               exit 0
             fi
             sleep 1
@@ -65,8 +70,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build React + TypeScript frontend
+      - name: Typecheck, test, and build React + TypeScript frontend
         working-directory: frontend
         run: |
           npm ci
+          npm run typecheck
+          npm test
           npm run build

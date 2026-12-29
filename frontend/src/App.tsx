@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { API_BASE_URL, fetchHealth, fetchMetrics } from "./api";
+import { API_BASE_DISPLAY, fetchHealth, fetchMetrics } from "./api";
 import { CalibrationAndCostCharts } from "./components/CalibrationAndCostCharts";
 import { LiveOrderScorer } from "./components/LiveOrderScorer";
 import { PolicyOverview } from "./components/PolicyOverview";
@@ -81,8 +81,8 @@ export function App() {
       <main className="main-content">
         {error ? (
           <div className="error-box">
-            <strong>Cannot reach FastAPI backend at {API_BASE_URL}:</strong> {error}. Start the API
-            locally with <code>uvicorn src.api:app --host 127.0.0.1 --port 8000</code> and{" "}
+            <strong>Cannot reach FastAPI backend at {API_BASE_DISPLAY}:</strong> {error}. Start
+            the API locally with <code>uvicorn src.api:app --host 127.0.0.1 --port 8000</code> and{" "}
             <button
               type="button"
               className="btn"
@@ -96,7 +96,9 @@ export function App() {
 
         {loading && !metrics ? (
           <div className="panel">
-            <p className="banner-meta">Loading calibrated policy metrics from {API_BASE_URL}...</p>
+            <p className="banner-meta">
+              Loading calibrated policy metrics from {API_BASE_DISPLAY}...
+            </p>
           </div>
         ) : null}
 
@@ -106,7 +108,7 @@ export function App() {
       </main>
 
       <footer className="footer">
-        <span>API Base: {API_BASE_URL}</span>
+        <span>API Base: {API_BASE_DISPLAY}</span>
         <span>
           Exact expected-cost routing · Deterministic artifact verified by CI
         </span>

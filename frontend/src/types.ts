@@ -83,6 +83,9 @@ export interface MetricsArtifact {
       test_start: string;
       test_end: string;
     };
+    adapter?: string;
+    cost_assumptions_are_proxies?: boolean;
+    proxy_cost_labels?: Record<string, string>;
   };
   cost_parameters: {
     chargeback_fee: number;
@@ -136,5 +139,28 @@ export interface ScoreResponse {
     p_high: number;
   };
   top_5_reason_codes: ReasonCode[];
+  is_synthetic_model: boolean;
+}
+
+export interface BatchScoreRequest {
+  transactions: ScoreRequest[];
+}
+
+export interface BucketCounts {
+  auto_approve: number;
+  manual_review: number;
+  auto_block: number;
+}
+
+export interface BatchSummary {
+  total_transactions: number;
+  bucket_counts: BucketCounts;
+  mean_calibrated_fraud_prob: number;
+  total_expected_cost: number;
+}
+
+export interface BatchScoreResponse {
+  summary: BatchSummary;
+  results: ScoreResponse[];
   is_synthetic_model: boolean;
 }
