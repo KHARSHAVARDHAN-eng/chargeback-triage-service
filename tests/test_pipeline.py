@@ -16,7 +16,7 @@ from src.adapters import (
     adapt_ieee_cis_df,
     adapt_ulb_creditcard_df,
 )
-from src.api import ScoringService, create_app
+from src.api import ScoringService, create_app, save_model_bundle
 from src.data import (
     ID_COLUMN,
     PRE_AUTH_FEATURE_COLUMNS,
@@ -928,3 +928,58 @@ def test_fastapi_health_and_score_endpoints(
     bad_payload["tx_amount"] = -10.0
     bad_resp = client.post("/score", json=bad_payload)
     assert bad_resp.status_code == 422
+
+
+def test_fastapi_lifespan_preloaded_model_bundle_and_fallback(
+    synthetic_dataset: tuple[pd.DataFrame, object],
+    trained_bundle: dict[str, object],
+    tmp_path: Path,
+) -> None:
+    _, meta = synthetic_dataset
+    splits = trained_bundle["splits"]
+    artifacts = trained_bundle["artifacts"]
+    selected_model = getattr(artifacts, "selected_model")
+    test_df = getattr(splits, "test")
+
+    bundle_path = tmp_path / "model_bundle.joblib"
+    save_model_bundle(
+        model=selected_model,
+        metadata=meta,  # type: ignore[arg-type]
+        default_cost_config=CostConfig(),
+        path=bundle_path,
+    )
+    assert bundle_path.is_file()
+
+    # 1. Startup lifespan loads pre-serialized bundle without refitting on first request
+    preloaded_app = create_app(bundle_path=bundle_path)
+    with TestClient(preloaded_app) as client:
+        assert getattr(preloaded_app.state, "model_source") == "serialized_bundle"
+        health = client.get("/health")
+        assert health.status_code == 200
+        health_json = health.json()
+        assert health_json["status"] == "ok"
+        assert health_json["model_source"] == "serialized_bundle"
+
+        row = test_df.loc[test_df[ID_COLUMN] == "TX-009291"].iloc[0]
+        score_payload = {
+            "transaction_id": str(row[ID_COLUMN]),
+            **{col: float(row[col]) for col in PRE_AUTH_FEATURE_COLUMNS},
+            "tx_hour": int(row["tx_hour"]),
+            "shipping_billing_mismatch": int(row["shipping_billing_mismatch"]),
+            "is_digital_goods": int(row["is_digital_goods"]),
+            "shipping_cost": float(row["shipping_cost"]),
+        }
+        resp = client.post("/score", json=score_payload)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["bucket"] == "auto_block"
+        assert len(body["top_5_reason_codes"]) == 5
+
+    # 2. Missing bundle cleanly falls back to in-memory deterministic fit at startup
+    missing_bundle = tmp_path / "missing_bundle.joblib"
+    fallback_app = create_app(bundle_path=missing_bundle)
+    with TestClient(fallback_app) as fb_client:
+        assert getattr(fallback_app.state, "model_source") == "fallback_in_memory"
+        fb_health = fb_client.get("/health")
+        assert fb_health.status_code == 200
+        assert fb_health.json()["model_source"] == "fallback_in_memory"

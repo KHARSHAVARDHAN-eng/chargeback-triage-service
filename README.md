@@ -187,6 +187,8 @@ flake8
 
 ### 4. Launch the lightweight FastAPI auth-time scoring API
 
+`python -m src.run_pipeline` pre-serializes a lightweight git-ignored `artifacts/model_bundle.joblib`, which the FastAPI `lifespan` hook loads eagerly at server startup (falling back to in-memory deterministic training only if the bundle is absent):
+
 ```bash
 uvicorn src.api:app --host 127.0.0.1 --port 8000
 ```

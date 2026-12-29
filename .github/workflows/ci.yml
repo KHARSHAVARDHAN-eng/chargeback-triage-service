@@ -44,9 +44,12 @@ jobs:
           API_PID=$!
           trap "kill ${API_PID} 2>/dev/null || true" EXIT
           for i in $(seq 1 30); do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/health || true)
+            BODY=$(curl -sS -w "\n%{http_code}" http://127.0.0.1:8000/health || true)
+            STATUS=$(echo "${BODY}" | tail -n 1)
             if [ "${STATUS}" = "200" ]; then
               echo "FastAPI health check passed: HTTP ${STATUS}"
+              echo "${BODY}" | head -n 1
+              echo "${BODY}" | grep -q '"model_source":"serialized_bundle"'
               exit 0
             fi
             sleep 1

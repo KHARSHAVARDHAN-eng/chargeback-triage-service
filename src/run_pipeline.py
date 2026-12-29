@@ -15,6 +15,7 @@ from src.adapters import (
     adapt_ieee_cis_df,
     adapt_ulb_creditcard_df,
 )
+from src.api import DEFAULT_MODEL_BUNDLE_PATH, save_model_bundle
 from src.data import (
     ID_COLUMN,
     TARGET_COLUMN,
@@ -119,6 +120,7 @@ def run_pipeline(
     input_csv: Path | str | None = None,
     adapter: AdapterName = "generic",
     proxy_config: ProxyCostConfig | None = None,
+    model_bundle_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the deterministic triage pipeline and optionally write JSON artifact.
 
@@ -278,6 +280,14 @@ def run_pipeline(
         serialized = json.dumps(payload, indent=2) + "\n"
         output_path.write_text(serialized, encoding="utf-8")
 
+    if model_bundle_path is not None:
+        save_model_bundle(
+            model=artifacts.selected_model,
+            metadata=metadata,
+            default_cost_config=config,
+            path=model_bundle_path,
+        )
+
     return payload
 
 
@@ -318,6 +328,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=0.50,
         help="Proxy LTV loss multiplier on tx_amount for ieee_cis/ulb adapters (default: 0.50).",
     )
+    parser.add_argument(
+        "--model-bundle-out",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to write serialized joblib model bundle for FastAPI lifespan "
+            f"(defaults to {DEFAULT_MODEL_BUNDLE_PATH} on synthetic runs)."
+        ),
+    )
     return parser
 
 
@@ -326,6 +345,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = _build_arg_parser().parse_args(argv)
     if args.input_csv is None and args.adapter != "generic":
         raise SystemExit("--adapter requires --input-csv to be provided.")
+
+    resolved_bundle_out: Path | None = (
+        args.model_bundle_out
+        if args.model_bundle_out is not None
+        else (DEFAULT_MODEL_BUNDLE_PATH if args.input_csv is None else None)
+    )
 
     try:
         proxy_cfg = ProxyCostConfig(
@@ -337,6 +362,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             input_csv=args.input_csv,
             adapter=args.adapter,
             proxy_config=proxy_cfg,
+            model_bundle_path=resolved_bundle_out,
         )
     except (FileNotFoundError, SchemaValidationError, ValueError) as exc:
         raise SystemExit(f"Pipeline error: {exc}") from exc

@@ -18,9 +18,10 @@ dist/
 .coverage
 htmlcov/
 
-# Local external benchmark data & scratch outputs (never commit raw third-party datasets)
+# Local external benchmark data, binary model bundles & scratch outputs
 data/
 artifacts/external_benchmark.json
+artifacts/*.joblib
 
 # OS & editor files
 .DS_Store

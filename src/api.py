@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import math
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Literal
+import math
+from pathlib import Path
+from typing import Any, AsyncIterator, Literal
 
+from fastapi import FastAPI
+import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.data import (
@@ -28,6 +31,9 @@ from src.triage import (
     route_transactions,
     train_and_calibrate_models,
 )
+
+DEFAULT_MODEL_BUNDLE_PATH = Path("artifacts/model_bundle.joblib")
+ModelSource = Literal["serialized_bundle", "fallback_in_memory", "injected"]
 
 
 class ScoreRequest(BaseModel):
@@ -135,6 +141,7 @@ class HealthResponse(BaseModel):
     model_family: str
     calibration_method: str
     is_synthetic_model: bool
+    model_source: ModelSource
 
 
 @dataclass
@@ -233,9 +240,55 @@ class ScoringService:
         )
 
 
+def save_model_bundle(
+    model: CalibratedRiskModel,
+    metadata: DatasetMetadata,
+    default_cost_config: CostConfig = CostConfig(),
+    path: Path = DEFAULT_MODEL_BUNDLE_PATH,
+) -> Path:
+    """Serialize fitted calibrated model, dataset metadata, and cost defaults to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bundle_payload = {
+        "model": model,
+        "metadata": metadata,
+        "default_cost_config": default_cost_config,
+    }
+    joblib.dump(bundle_payload, path, compress=3)
+    return path
+
+
+def load_model_bundle(path: Path = DEFAULT_MODEL_BUNDLE_PATH) -> ScoringService:
+    """Load a pre-serialized calibrated model bundle and initialize TreeSHAP explainer."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Model bundle not found: {path}")
+    loaded = joblib.load(path)
+    if not isinstance(loaded, dict) or not {"model", "metadata", "default_cost_config"}.issubset(
+        loaded.keys()
+    ):
+        raise ValueError(f"Malformed model bundle at {path}")
+
+    model = loaded["model"]
+    metadata = loaded["metadata"]
+    default_cost_config = loaded["default_cost_config"]
+    if not isinstance(model, CalibratedRiskModel):
+        raise ValueError("Bundle 'model' must be a CalibratedRiskModel instance.")
+    if not isinstance(metadata, DatasetMetadata):
+        raise ValueError("Bundle 'metadata' must be a DatasetMetadata instance.")
+    if not isinstance(default_cost_config, CostConfig):
+        raise ValueError("Bundle 'default_cost_config' must be a CostConfig instance.")
+
+    explainer = FraudShapExplainer(model)
+    return ScoringService(
+        model=model,
+        explainer=explainer,
+        metadata=metadata,
+        default_cost_config=default_cost_config,
+    )
+
+
 @lru_cache(maxsize=1)
 def get_default_scoring_service() -> ScoringService:
-    """Build and cache the default deterministic synthetic calibrated scoring service."""
+    """Fallback builder that fits and caches the deterministic synthetic scoring service."""
     df, metadata = generate_synthetic_transactions(n_samples=10_000, seed=42)
     splits = chronological_split(df, train_frac=0.60, val_frac=0.20, test_frac=0.20)
     artifacts = train_and_calibrate_models(splits, seed=42)
@@ -247,8 +300,33 @@ def get_default_scoring_service() -> ScoringService:
     )
 
 
-def create_app(service: ScoringService | None = None) -> FastAPI:
-    """Create the FastAPI application with /health and /score endpoints."""
+def load_or_build_scoring_service(
+    bundle_path: Path = DEFAULT_MODEL_BUNDLE_PATH,
+) -> tuple[ScoringService, ModelSource]:
+    """Load pre-serialized model bundle if present; otherwise fall back to in-memory fit."""
+    if bundle_path.is_file():
+        return load_model_bundle(bundle_path), "serialized_bundle"
+    return get_default_scoring_service(), "fallback_in_memory"
+
+
+def create_app(
+    service: ScoringService | None = None,
+    bundle_path: Path | None = None,
+) -> FastAPI:
+    """Create the FastAPI app with startup lifespan preloading for /health and /score."""
+    resolved_bundle_path = bundle_path if bundle_path is not None else DEFAULT_MODEL_BUNDLE_PATH
+
+    @asynccontextmanager
+    async def lifespan(api_app: FastAPI) -> AsyncIterator[None]:
+        if service is not None:
+            api_app.state.scoring_service = service
+            api_app.state.model_source = "injected"
+        else:
+            loaded_svc, source = load_or_build_scoring_service(resolved_bundle_path)
+            api_app.state.scoring_service = loaded_svc
+            api_app.state.model_source = source
+        yield
+
     api = FastAPI(
         title="Chargeback vs. False-Decline Triage API",
         version="0.1.0",
@@ -256,24 +334,44 @@ def create_app(service: ScoringService | None = None) -> FastAPI:
             "Pre-authorization calibrated fraud probability scoring, exact expected-cost "
             "3-way triage routing, and local TreeSHAP reason codes."
         ),
+        lifespan=lifespan,
     )
 
-    def _resolve_service() -> ScoringService:
-        return service if service is not None else get_default_scoring_service()
+    def _resolve_service() -> tuple[ScoringService, ModelSource]:
+        existing = getattr(api.state, "scoring_service", None)
+        existing_source = getattr(api.state, "model_source", None)
+        if isinstance(existing, ScoringService) and existing_source in (
+            "serialized_bundle",
+            "fallback_in_memory",
+            "injected",
+        ):
+            src_typed: ModelSource = existing_source
+            return existing, src_typed
+
+        if service is not None:
+            api.state.scoring_service = service
+            api.state.model_source = "injected"
+            return service, "injected"
+
+        loaded_svc, source = load_or_build_scoring_service(resolved_bundle_path)
+        api.state.scoring_service = loaded_svc
+        api.state.model_source = source
+        return loaded_svc, source
 
     @api.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
-        svc = _resolve_service()
+        svc, source = _resolve_service()
         return HealthResponse(
             status="ok",
             model_family="lightgbm",
             calibration_method=svc.model.method,
             is_synthetic_model=svc.metadata.is_synthetic,
+            model_source=source,
         )
 
     @api.post("/score", response_model=ScoreResponse)
     def score(payload: ScoreRequest) -> ScoreResponse:
-        svc = _resolve_service()
+        svc, _ = _resolve_service()
         return svc.score_transaction(payload)
 
     return api
