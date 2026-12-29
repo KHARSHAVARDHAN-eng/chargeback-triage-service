@@ -2,16 +2,27 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+import pandas as pd
+
+from src.adapters import (
+    AdapterName,
+    ProxyCostConfig,
+    adapt_ieee_cis_df,
+    adapt_ulb_creditcard_df,
+)
 from src.data import (
     ID_COLUMN,
     TARGET_COLUMN,
     TIMESTAMP_COLUMN,
+    DatasetMetadata,
     chronological_split,
     generate_synthetic_transactions,
+    load_transactions_file,
 )
 from src.explain import FraudShapExplainer
 from src.triage import (
@@ -60,17 +71,65 @@ def _serialize_policy_evaluation(evaluation: PolicyEvaluation) -> dict[str, Any]
     }
 
 
+def _load_external_dataset(
+    input_csv: Path,
+    adapter: AdapterName,
+    proxy_config: ProxyCostConfig,
+) -> tuple[pd.DataFrame, DatasetMetadata]:
+    """Load an external CSV/Parquet dataset using the selected benchmark or generic adapter."""
+    if adapter == "generic":
+        return load_transactions_file(input_csv)
+
+    suffix = input_csv.suffix.lower()
+    if suffix in {".parquet", ".pq"}:
+        raw_df = pd.read_parquet(input_csv)
+    else:
+        raw_df = pd.read_csv(input_csv)
+
+    if adapter == "ieee_cis":
+        return adapt_ieee_cis_df(
+            raw_df,
+            proxy_config=proxy_config,
+            source_name=f"ieee_cis:{input_csv.name}",
+        )
+    if adapter == "ulb":
+        return adapt_ulb_creditcard_df(
+            raw_df,
+            proxy_config=proxy_config,
+            source_name=f"ulb:{input_csv.name}",
+        )
+    raise ValueError(f"Unsupported adapter: {adapter}")
+
+
 def run_pipeline(
     *,
     n_samples: int = 10_000,
     seed: int = 42,
     cost_config: CostConfig | None = None,
     output_path: Path | None = DEFAULT_ARTIFACT_PATH,
+    input_csv: Path | str | None = None,
+    adapter: AdapterName = "generic",
+    proxy_config: ProxyCostConfig | None = None,
 ) -> dict[str, Any]:
-    """Execute the deterministic triage pipeline and optionally write JSON artifact."""
-    config = cost_config or CostConfig()
+    """Execute the deterministic triage pipeline and optionally write JSON artifact.
 
-    df, metadata = generate_synthetic_transactions(n_samples=n_samples, seed=seed)
+    When `input_csv` is None, runs the canonical deterministic synthetic generator
+    (`seed=42`, `is_synthetic=True`) with an unchanged byte-for-byte JSON schema.
+    When `input_csv` is supplied, adapts and validates external data (`is_synthetic=False`)
+    and records explicit proxy-cost disclosures when benchmark adapters are used.
+    """
+    config = cost_config or CostConfig()
+    resolved_proxy_cfg = proxy_config or ProxyCostConfig()
+
+    if input_csv is None:
+        df, metadata = generate_synthetic_transactions(n_samples=n_samples, seed=seed)
+    else:
+        df, metadata = _load_external_dataset(
+            input_csv=Path(input_csv),
+            adapter=adapter,
+            proxy_config=resolved_proxy_cfg,
+        )
+
     splits = chronological_split(df, train_frac=0.60, val_frac=0.20, test_frac=0.20)
     artifacts = train_and_calibrate_models(splits, seed=seed)
 
@@ -147,28 +206,34 @@ def run_pipeline(
             }
         )
 
-    payload: dict[str, Any] = {
-        "data_summary": {
-            "is_synthetic": metadata.is_synthetic,
-            "source_name": metadata.source_name,
-            "seed": metadata.seed,
-            "n_total": metadata.n_rows,
-            "n_train": len(splits.train),
-            "n_val": len(splits.val),
-            "n_test": len(splits.test),
-            "fraud_rate_total": _r6(metadata.fraud_rate),
-            "fraud_rate_train": _r6(float(splits.train[TARGET_COLUMN].mean())),
-            "fraud_rate_val": _r6(float(splits.val[TARGET_COLUMN].mean())),
-            "fraud_rate_test": _r6(float(splits.test[TARGET_COLUMN].mean())),
-            "split_boundaries": {
-                "train_start": splits.train[TIMESTAMP_COLUMN].min().isoformat(),
-                "train_end": splits.train[TIMESTAMP_COLUMN].max().isoformat(),
-                "val_start": splits.val[TIMESTAMP_COLUMN].min().isoformat(),
-                "val_end": splits.val[TIMESTAMP_COLUMN].max().isoformat(),
-                "test_start": splits.test[TIMESTAMP_COLUMN].min().isoformat(),
-                "test_end": splits.test[TIMESTAMP_COLUMN].max().isoformat(),
-            },
+    data_summary: dict[str, Any] = {
+        "is_synthetic": metadata.is_synthetic,
+        "source_name": metadata.source_name,
+        "seed": metadata.seed,
+        "n_total": metadata.n_rows,
+        "n_train": len(splits.train),
+        "n_val": len(splits.val),
+        "n_test": len(splits.test),
+        "fraud_rate_total": _r6(metadata.fraud_rate),
+        "fraud_rate_train": _r6(float(splits.train[TARGET_COLUMN].mean())),
+        "fraud_rate_val": _r6(float(splits.val[TARGET_COLUMN].mean())),
+        "fraud_rate_test": _r6(float(splits.test[TARGET_COLUMN].mean())),
+        "split_boundaries": {
+            "train_start": splits.train[TIMESTAMP_COLUMN].min().isoformat(),
+            "train_end": splits.train[TIMESTAMP_COLUMN].max().isoformat(),
+            "val_start": splits.val[TIMESTAMP_COLUMN].min().isoformat(),
+            "val_end": splits.val[TIMESTAMP_COLUMN].max().isoformat(),
+            "test_start": splits.test[TIMESTAMP_COLUMN].min().isoformat(),
+            "test_end": splits.test[TIMESTAMP_COLUMN].max().isoformat(),
         },
+    }
+    if metadata.cost_assumptions_are_proxies:
+        data_summary["adapter"] = adapter
+        data_summary["cost_assumptions_are_proxies"] = True
+        data_summary["proxy_cost_labels"] = dict(metadata.proxy_cost_labels)
+
+    payload: dict[str, Any] = {
+        "data_summary": data_summary,
         "cost_parameters": {
             "chargeback_fee": _r2(config.chargeback_fee),
             "review_cost": _r2(config.review_cost),
@@ -207,12 +272,70 @@ def run_pipeline(
     return payload
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run the deterministic Chargeback vs. False-Decline Triage pipeline on the "
+            "default synthetic dataset (seed=42) or an external CSV/Parquet dataset."
+        )
+    )
+    parser.add_argument(
+        "--input-csv",
+        type=Path,
+        default=None,
+        help="Optional path to an external CSV/Parquet transaction file (sets is_synthetic=False).",
+    )
+    parser.add_argument(
+        "--adapter",
+        choices=("ieee_cis", "ulb", "generic"),
+        default="generic",
+        help="Schema adapter for --input-csv: ieee_cis, ulb, or generic (default: generic).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_ARTIFACT_PATH,
+        help=f"Path to write JSON metrics/policy artifact (default: {DEFAULT_ARTIFACT_PATH}).",
+    )
+    parser.add_argument(
+        "--margin-rate-proxy",
+        type=float,
+        default=0.30,
+        help="Proxy gross margin multiplier for ieee_cis/ulb adapters (default: 0.30).",
+    )
+    parser.add_argument(
+        "--ltv-loss-proxy-multiplier",
+        type=float,
+        default=0.50,
+        help="Proxy LTV loss multiplier on tx_amount for ieee_cis/ulb adapters (default: 0.50).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     """CLI entry point for `python -m src.run_pipeline`."""
-    payload = run_pipeline(output_path=DEFAULT_ARTIFACT_PATH)
+    args = _build_arg_parser().parse_args(argv)
+    if args.input_csv is None and args.adapter != "generic":
+        raise SystemExit("--adapter requires --input-csv to be provided.")
+
+    proxy_cfg = ProxyCostConfig(
+        margin_rate_proxy=args.margin_rate_proxy,
+        ltv_loss_proxy_multiplier=args.ltv_loss_proxy_multiplier,
+    )
+    payload = run_pipeline(
+        output_path=args.output,
+        input_csv=args.input_csv,
+        adapter=args.adapter,
+        proxy_config=proxy_cfg,
+    )
     selected_cal = payload["selected_model"]["calibration_method"]
     p3 = payload["policy_comparison_test"]["cost_optimal_3way"]
-    print(f"Wrote deterministic artifact to {DEFAULT_ARTIFACT_PATH}")
+    mode_label = (
+        "SYNTHETIC (is_synthetic=True)"
+        if payload["data_summary"]["is_synthetic"]
+        else f"EXTERNAL ({args.adapter}, is_synthetic=False)"
+    )
+    print(f"Wrote deterministic artifact to {args.output} [{mode_label}]")
     print(f"Selected LightGBM calibration: {selected_cal}")
     print(
         f"3-way triage test net cost: ${p3['total_net_cost']:,.2f} "

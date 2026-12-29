@@ -51,17 +51,29 @@ $$\text{Total Net Margin}(\pi) = \underbrace{\sum_{i:\, y_i = 0} M_i}_{\text{Ora
 chargeback-triage-service/
 ├── src/
 │   ├── data.py          # Strict pre-auth schema validator, leakage blocker, synthetic generator, chronological 60/20/20 split
+│   ├── adapters.py      # Strictly causal IEEE-CIS and ULB Credit Card adapters with explicit proxy cost labeling
 │   ├── triage.py        # LightGBM (class-balanced) + Logistic Regression, val OOF Platt/Isotonic calibration, exact 3-way cost router
 │   ├── explain.py       # TreeSHAP local attributions -> top-5 plain-English reason codes per flagged transaction
-│   └── run_pipeline.py  # Deterministic end-to-end runner exporting artifacts/metrics_and_policy.json
+│   └── run_pipeline.py  # Deterministic runner supporting default synthetic mode or --input-csv --adapter {ieee_cis,ulb,generic}
 ├── app/
-│   └── streamlit_app.py # Interactive console: synthetic/upload mode banner, live cost sliders, calibration/cost curves, SHAP inspector
+│   └── streamlit_app.py # Interactive console: synthetic/upload mode banner, schema adapters, live cost sliders, curves, SHAP inspector
 ├── tests/
-│   └── test_pipeline.py # Pytest suite: schema, leakage, chronological split, calibration, cost math, SHAP, determinism, AppTest
+│   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, split, calibration, cost math, SHAP, determinism, AppTest
 ├── artifacts/
 │   └── metrics_and_policy.json  # Deterministic machine-independent evaluation artifact
 └── .github/workflows/ci.yml     # Python 3.11 CI: pytest, mypy, flake8, deterministic artifact check, live Streamlit health check
 ```
+
+### Hybrid Data Strategy
+
+This repository uses a **hybrid data strategy** to balance reproducible engineering verification with real-world external benchmark evaluation:
+
+- **Default Synthetic Mode (`seed=42`, `is_synthetic=True`):** Running `python -m src.run_pipeline` with no arguments generates 10,000 deterministic pre-authorization orders containing explicit order economics (`estimated_margin`, `estimated_ltv_loss`, `shipping_cost`). This guarantees zero-download CI reproducibility, byte-for-byte artifact determinism across platforms, and exact validation of the 3-way expected-cost math.
+- **External Benchmark & Merchant Mode (`--input-csv`, `is_synthetic=False`):** Use [`src/adapters.py`](src/adapters.py) via CLI flags (`--adapter ieee_cis`, `--adapter ulb`, or `--adapter generic`) or the Streamlit sidebar uploader to evaluate real datasets locally without committing third-party data to git:
+  - **`ieee_cis`:** Maps `TransactionID`, `TransactionDT`, `TransactionAMT`/`TransactionAmt`, and `isFraud` (plus optional `card1`, `ProductCD`, `P_emaildomain`/`R_emaildomain`, `DeviceInfo`, `D1`, `addr2`) into the canonical pre-auth schema using strictly causal (past-only) rolling velocity, 30-day average amount, and device-reuse features.
+  - **`ulb`:** Maps `Time`, `Amount`, and `Class` (plus optional row-local `V1..V28` PCA tail-risk magnitude) using strictly causal stream velocity and expanding average amount features.
+  - **`generic`:** Loads merchant CSV/Parquet files already matching the canonical pre-authorization contract (accepts either `tx_timestamp` or `timestamp`).
+- **Explicit Proxy-Cost Caveats for Public Benchmarks:** Neither IEEE-CIS nor ULB provides true merchant gross margin or customer false-decline LTV loss. Both adapters derive `estimated_margin` and `estimated_ltv_loss` via configurable multipliers (`--margin-rate-proxy`, default `0.30`; `--ltv-loss-proxy-multiplier`, default `0.50`) and explicitly tag every adapted run with `is_synthetic=False`, `cost_assumptions_are_proxies=True`, and human-readable `PROXY:` labels. Dollar savings reported on adapted public benchmarks therefore measure sensitivity under stated proxy economics rather than audited merchant P&L; ULB also omits account, shipping, and device metadata (neutralized to `0`).
 
 ### Leakage & Split Safeguards
 
@@ -133,8 +145,34 @@ pip install --no-cache-dir -e ".[dev]"
 
 ### 2. Run deterministic training, calibration, triage & SHAP pipeline
 
+Default reproducible synthetic run (`seed=42`, `is_synthetic=True`):
+
 ```bash
 python -m src.run_pipeline
+```
+
+External benchmark or merchant CSV runs (`is_synthetic=False`):
+
+```bash
+# IEEE-CIS Fraud Detection CSV (explicitly labeled proxy margin/LTV multipliers)
+python -m src.run_pipeline \
+  --input-csv path/to/train_transaction.csv \
+  --adapter ieee_cis \
+  --margin-rate-proxy 0.30 \
+  --ltv-loss-proxy-multiplier 0.50 \
+  --output artifacts/ieee_cis_metrics.json
+
+# ULB Credit Card Fraud CSV (explicitly labeled proxy margin/LTV multipliers)
+python -m src.run_pipeline \
+  --input-csv path/to/creditcard.csv \
+  --adapter ulb \
+  --output artifacts/ulb_metrics.json
+
+# Merchant pre-authorization CSV matching canonical schema
+python -m src.run_pipeline \
+  --input-csv path/to/merchant_transactions.csv \
+  --adapter generic \
+  --output artifacts/merchant_metrics.json
 ```
 
 ### 3. Run verification suite (tests, static types, lint)

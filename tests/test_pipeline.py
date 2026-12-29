@@ -10,6 +10,11 @@ import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from src.adapters import (
+    ProxyCostConfig,
+    adapt_ieee_cis_df,
+    adapt_ulb_creditcard_df,
+)
 from src.data import (
     ID_COLUMN,
     PRE_AUTH_FEATURE_COLUMNS,
@@ -23,7 +28,7 @@ from src.data import (
     validate_transactions_df,
 )
 from src.explain import FraudShapExplainer
-from src.run_pipeline import DEFAULT_ARTIFACT_PATH, run_pipeline
+from src.run_pipeline import DEFAULT_ARTIFACT_PATH, main as run_pipeline_main, run_pipeline
 from src.triage import (
     CostConfig,
     compare_policies,
@@ -505,3 +510,267 @@ def test_streamlit_console_smoke_and_slider_interaction() -> None:
 
     # Verify KPI metrics rendered
     assert len(at.metric) >= 5
+
+
+# ---------------------------------------------------------------------------
+# 9. Hybrid external benchmark adapters (IEEE-CIS, ULB, generic) tests
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_ieee_cis_df(n_rows: int = 180) -> pd.DataFrame:
+    """Build a tiny deterministic in-memory mock IEEE-CIS DataFrame (no network)."""
+    rng = np.random.default_rng(101)
+    dts = np.cumsum(rng.integers(300, 3600, size=n_rows)).astype(np.float64)
+    is_fraud = np.zeros(n_rows, dtype=np.int64)
+    # Plant deterministic fraud cases across train, val, and test chronological windows
+    fraud_indices = np.arange(5, n_rows, 7)
+    is_fraud[fraud_indices] = 1
+
+    amounts = np.where(
+        is_fraud == 1,
+        rng.uniform(220.0, 650.0, size=n_rows),
+        rng.uniform(15.0, 140.0, size=n_rows),
+    )
+    cards = np.where(
+        is_fraud == 1,
+        rng.integers(1000, 1005, size=n_rows),
+        rng.integers(2000, 2040, size=n_rows),
+    )
+    products = np.where(is_fraud == 1, "C", "W")
+    p_emails = np.full(n_rows, "gmail.com", dtype=object)
+    r_emails = np.where(is_fraud == 1, "protonmail.com", "gmail.com")
+    devices = np.where(is_fraud == 1, "SHARED-BOT-DEV", [f"DEV-{i % 45}" for i in range(n_rows)])
+    d1_days = np.where(
+        is_fraud == 1,
+        rng.integers(0, 5, size=n_rows),
+        rng.integers(30, 400, size=n_rows),
+    )
+    addr2 = np.where(is_fraud == 1, 60.0, 87.0)
+
+    return pd.DataFrame(
+        {
+            "TransactionID": [f"IEEE-{i:05d}" for i in range(1, n_rows + 1)],
+            "TransactionDT": dts,
+            "TransactionAMT": np.round(amounts, 2),
+            "isFraud": is_fraud,
+            "card1": cards,
+            "ProductCD": products,
+            "P_emaildomain": p_emails,
+            "R_emaildomain": r_emails,
+            "DeviceInfo": devices,
+            "D1": d1_days,
+            "addr2": addr2,
+        }
+    )
+
+
+def _make_mock_ulb_df(n_rows: int = 180) -> pd.DataFrame:
+    """Build a tiny deterministic in-memory mock ULB Credit Card DataFrame (no network)."""
+    rng = np.random.default_rng(202)
+    times = np.cumsum(rng.integers(120, 1200, size=n_rows)).astype(np.float64)
+    y = np.zeros(n_rows, dtype=np.int64)
+    fraud_indices = np.arange(4, n_rows, 7)
+    y[fraud_indices] = 1
+
+    amounts = np.where(
+        y == 1,
+        rng.uniform(180.0, 520.0, size=n_rows),
+        rng.uniform(5.0, 95.0, size=n_rows),
+    )
+    amounts[0] = 0.0  # Include realistic $0 card-verification edge case
+    v1 = np.where(y == 1, rng.normal(6.5, 0.8, size=n_rows), rng.normal(0.0, 0.7, size=n_rows))
+    v2 = np.where(y == 1, rng.normal(-5.5, 0.8, size=n_rows), rng.normal(0.0, 0.7, size=n_rows))
+
+    return pd.DataFrame(
+        {
+            "Time": times,
+            "Amount": np.round(amounts, 2),
+            "V1": np.round(v1, 4),
+            "V2": np.round(v2, 4),
+            "Class": y,
+        }
+    )
+
+
+def test_adapt_ieee_cis_df_mapping_proxies_and_strict_causality() -> None:
+    raw = _make_mock_ieee_cis_df(n_rows=40)
+    proxy_cfg = ProxyCostConfig(
+        margin_rate_proxy=0.35,
+        ltv_loss_proxy_multiplier=0.75,
+        min_estimated_margin_proxy=2.0,
+        min_estimated_ltv_loss_proxy=20.0,
+    )
+    adapted, meta = adapt_ieee_cis_df(raw, proxy_config=proxy_cfg)
+
+    assert meta.is_synthetic is False
+    assert meta.cost_assumptions_are_proxies is True
+    assert "PROXY:" in meta.proxy_cost_labels["estimated_margin"]
+    assert "PROXY:" in meta.proxy_cost_labels["estimated_ltv_loss"]
+    assert adapted.attrs["is_synthetic"] is False
+    assert adapted.attrs["cost_assumptions_are_proxies"] is True
+
+    # Verify exact column mapping and proxy cost calculation
+    assert adapted[ID_COLUMN].tolist() == raw["TransactionID"].tolist()
+    assert adapted[TIMESTAMP_COLUMN].is_monotonic_increasing
+    assert np.allclose(adapted["tx_amount"].to_numpy(), raw["TransactionAMT"].to_numpy())
+    assert adapted[TARGET_COLUMN].tolist() == raw["isFraud"].tolist()
+
+    row0_amt = float(adapted.loc[0, "tx_amount"])
+    assert float(adapted.loc[0, "estimated_margin"]) == pytest.approx(
+        round(max(row0_amt * 0.35, 2.0), 2)
+    )
+    assert float(adapted.loc[0, "estimated_ltv_loss"]) == pytest.approx(
+        round(max(row0_amt * 0.75, 20.0), 2)
+    )
+
+    # Anti-leakage future-mutation check: changing future rows must NOT alter earlier rows
+    mutated = raw.copy()
+    mutated.loc[10:, "TransactionAMT"] = 9999.0
+    mutated.loc[10:, "DeviceInfo"] = raw.loc[0, "DeviceInfo"]
+    mutated.loc[10:, "card1"] = 99999
+    adapted_mut, _ = adapt_ieee_cis_df(mutated, proxy_config=proxy_cfg)
+    causal_cols = [
+        "velocity_1h",
+        "velocity_24h",
+        "avg_amount_30d",
+        "amount_vs_avg_ratio",
+        "device_reuse_count",
+    ]
+    pd.testing.assert_frame_equal(
+        adapted.iloc[:10][causal_cols].reset_index(drop=True),
+        adapted_mut.iloc[:10][causal_cols].reset_index(drop=True),
+    )
+
+    # Minimal 4-column IEEE-CIS DataFrame (TransactionID, TransactionDT, TransactionAMT, isFraud)
+    minimal = raw[["TransactionID", "TransactionDT", "TransactionAMT", "isFraud"]]
+    adapted_min, meta_min = adapt_ieee_cis_df(minimal, proxy_config=proxy_cfg)
+    assert meta_min.is_synthetic is False
+    assert len(adapted_min) == len(raw)
+
+    # Leakage column rejection on raw IEEE-CIS input
+    leaky = raw.copy()
+    leaky["chargeback_date"] = "2018-01-15"
+    with pytest.raises(LeakageColumnError, match="leakage"):
+        adapt_ieee_cis_df(leaky)
+
+
+def test_adapt_ulb_creditcard_df_mapping_proxies_and_strict_causality() -> None:
+    raw = _make_mock_ulb_df(n_rows=40)
+    proxy_cfg = ProxyCostConfig(
+        margin_rate_proxy=0.25,
+        ltv_loss_proxy_multiplier=0.60,
+        min_estimated_margin_proxy=1.5,
+        min_estimated_ltv_loss_proxy=18.0,
+    )
+    adapted, meta = adapt_ulb_creditcard_df(raw, proxy_config=proxy_cfg)
+
+    assert meta.is_synthetic is False
+    assert meta.cost_assumptions_are_proxies is True
+    assert "PROXY:" in meta.proxy_cost_labels["estimated_margin"]
+    assert "PROXY:" in meta.proxy_cost_labels["estimated_ltv_loss"]
+    assert adapted[TIMESTAMP_COLUMN].is_monotonic_increasing
+    assert adapted[TARGET_COLUMN].tolist() == raw["Class"].tolist()
+
+    # $0.00 card-verification transaction edge case
+    assert float(adapted.loc[0, "tx_amount"]) == 0.0
+    assert float(adapted.loc[0, "estimated_margin"]) == 0.0
+    assert float(adapted.loc[0, "estimated_ltv_loss"]) == 18.0
+
+    # Anti-leakage future-mutation check: mutating rows >= 10 must not alter rows 0..9
+    mutated = raw.copy()
+    mutated.loc[10:, "Amount"] = 8888.0
+    mutated.loc[10:, "V1"] = 50.0
+    adapted_mut, _ = adapt_ulb_creditcard_df(mutated, proxy_config=proxy_cfg)
+    causal_cols = [
+        "velocity_1h",
+        "velocity_24h",
+        "avg_amount_30d",
+        "amount_vs_avg_ratio",
+        "country_risk_score",
+    ]
+    pd.testing.assert_frame_equal(
+        adapted.iloc[:10][causal_cols].reset_index(drop=True),
+        adapted_mut.iloc[:10][causal_cols].reset_index(drop=True),
+    )
+
+    # Minimal 3-column ULB DataFrame (Time, Amount, Class)
+    minimal_ulb = raw[["Time", "Amount", "Class"]]
+    adapted_min_ulb, meta_min_ulb = adapt_ulb_creditcard_df(minimal_ulb, proxy_config=proxy_cfg)
+    assert meta_min_ulb.is_synthetic is False
+    assert len(adapted_min_ulb) == len(raw)
+
+    # Leakage column rejection on raw ULB input
+    leaky = raw.copy()
+    leaky["fraud_confirmed"] = 1
+    with pytest.raises(LeakageColumnError, match="leakage"):
+        adapt_ulb_creditcard_df(leaky)
+
+
+def test_run_pipeline_cli_with_mock_adapters(
+    synthetic_dataset: tuple[pd.DataFrame, object],
+    tmp_path: Path,
+) -> None:
+    # 1. IEEE-CIS mock CSV via CLI flags
+    ieee_csv = tmp_path / "mock_ieee.csv"
+    ieee_out = tmp_path / "ieee_metrics.json"
+    _make_mock_ieee_cis_df(n_rows=180).to_csv(ieee_csv, index=False)
+    run_pipeline_main(
+        [
+            "--input-csv",
+            str(ieee_csv),
+            "--adapter",
+            "ieee_cis",
+            "--margin-rate-proxy",
+            "0.32",
+            "--ltv-loss-proxy-multiplier",
+            "0.65",
+            "--output",
+            str(ieee_out),
+        ]
+    )
+    ieee_payload = json.loads(ieee_out.read_text(encoding="utf-8"))
+    assert ieee_payload["data_summary"]["is_synthetic"] is False
+    assert ieee_payload["data_summary"]["adapter"] == "ieee_cis"
+    assert ieee_payload["data_summary"]["cost_assumptions_are_proxies"] is True
+    assert "0.32" in ieee_payload["data_summary"]["proxy_cost_labels"]["estimated_margin"]
+    assert "0.65" in ieee_payload["data_summary"]["proxy_cost_labels"]["estimated_ltv_loss"]
+
+    # 2. ULB mock CSV via CLI flags
+    ulb_csv = tmp_path / "mock_ulb.csv"
+    ulb_out = tmp_path / "ulb_metrics.json"
+    _make_mock_ulb_df(n_rows=180).to_csv(ulb_csv, index=False)
+    run_pipeline_main(
+        [
+            "--input-csv",
+            str(ulb_csv),
+            "--adapter",
+            "ulb",
+            "--output",
+            str(ulb_out),
+        ]
+    )
+    ulb_payload = json.loads(ulb_out.read_text(encoding="utf-8"))
+    assert ulb_payload["data_summary"]["is_synthetic"] is False
+    assert ulb_payload["data_summary"]["adapter"] == "ulb"
+    assert ulb_payload["data_summary"]["cost_assumptions_are_proxies"] is True
+
+    # 3. Generic pre-auth CSV via CLI flags (accepts `timestamp` alias too)
+    syn_df, _ = synthetic_dataset
+    generic_csv = tmp_path / "mock_generic.csv"
+    generic_out = tmp_path / "generic_metrics.json"
+    syn_df.head(600).rename(columns={TIMESTAMP_COLUMN: "timestamp"}).to_csv(
+        generic_csv, index=False
+    )
+    run_pipeline_main(
+        [
+            "--input-csv",
+            str(generic_csv),
+            "--adapter",
+            "generic",
+            "--output",
+            str(generic_out),
+        ]
+    )
+    gen_payload = json.loads(generic_out.read_text(encoding="utf-8"))
+    assert gen_payload["data_summary"]["is_synthetic"] is False
+    assert "cost_assumptions_are_proxies" not in gen_payload["data_summary"]

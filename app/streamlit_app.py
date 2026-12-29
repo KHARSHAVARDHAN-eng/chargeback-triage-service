@@ -11,6 +11,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src.adapters import (
+    AdapterName,
+    ProxyCostConfig,
+    adapt_ieee_cis_df,
+    adapt_ulb_creditcard_df,
+)
 from src.data import (
     ID_COLUMN,
     SHIPPING_COST_COLUMN,
@@ -60,10 +66,34 @@ def load_synthetic_bundle(n_samples: int = 10_000, seed: int = 42) -> ConsoleBun
 
 
 @st.cache_resource(show_spinner="Validating upload and fitting calibrated risk model...")
-def load_uploaded_bundle(file_bytes: bytes, filename: str, content_hash: str) -> ConsoleBundle:
+def load_uploaded_bundle(
+    file_bytes: bytes,
+    filename: str,
+    content_hash: str,
+    adapter: AdapterName = "generic",
+) -> ConsoleBundle:
     """Validate an uploaded CSV/Parquet dataset and fit a fresh chronological risk model."""
     _ = content_hash  # Included in cache key for explicit content-based invalidation
-    df, metadata = load_transactions_file(io.BytesIO(file_bytes), filename=filename)
+    if adapter == "generic":
+        df, metadata = load_transactions_file(io.BytesIO(file_bytes), filename=filename)
+    else:
+        raw_df = (
+            pd.read_parquet(io.BytesIO(file_bytes))
+            if filename.lower().endswith((".parquet", ".pq"))
+            else pd.read_csv(io.BytesIO(file_bytes))
+        )
+        if adapter == "ieee_cis":
+            df, metadata = adapt_ieee_cis_df(
+                raw_df,
+                proxy_config=ProxyCostConfig(),
+                source_name=f"ieee_cis:{filename}",
+            )
+        else:
+            df, metadata = adapt_ulb_creditcard_df(
+                raw_df,
+                proxy_config=ProxyCostConfig(),
+                source_name=f"ulb:{filename}",
+            )
     splits = chronological_split(df, train_frac=0.60, val_frac=0.20, test_frac=0.20)
     artifacts = train_and_calibrate_models(splits, seed=42)
     explainer = FraudShapExplainer(artifacts.selected_model)
@@ -236,10 +266,17 @@ def main() -> None:
 
     # Sidebar: data upload & cost controls
     st.sidebar.header("1. Transaction Data")
+    upload_adapter: AdapterName = st.sidebar.selectbox(
+        "Upload Schema Adapter",
+        options=["generic", "ieee_cis", "ulb"],
+        index=0,
+        key="upload_adapter",
+        help="Use 'generic' for pre-auth schema files, or 'ieee_cis'/'ulb' for benchmark CSVs.",
+    )
     uploaded_file = st.sidebar.file_uploader(
         "Upload pre-authorization CSV or Parquet",
         type=["csv", "parquet"],
-        help="Must match the pre-authorization schema with zero post-auth leakage columns.",
+        help="Must match the selected adapter schema with zero post-auth leakage columns.",
     )
 
     upload_error: str | None = None
@@ -248,7 +285,12 @@ def main() -> None:
         raw_bytes = uploaded_file.getvalue()
         digest = hashlib.sha256(raw_bytes).hexdigest()
         try:
-            bundle = load_uploaded_bundle(raw_bytes, uploaded_file.name, digest)
+            bundle = load_uploaded_bundle(
+                raw_bytes,
+                uploaded_file.name,
+                digest,
+                adapter=upload_adapter,
+            )
         except (SchemaValidationError, ValueError) as exc:
             upload_error = str(exc)
             bundle = load_synthetic_bundle()
@@ -271,6 +313,12 @@ def main() -> None:
             f"**UPLOADED DATA MODE (is_synthetic=False)** — Loaded `{bundle.metadata.source_name}` "
             f"(n={bundle.metadata.n_rows:,}, fraud rate={bundle.metadata.fraud_rate:.2%})."
         )
+        if bundle.metadata.cost_assumptions_are_proxies:
+            st.info(
+                "**PROXY COST ASSUMPTIONS ACTIVE:** `estimated_margin` and "
+                "`estimated_ltv_loss` are synthesized proxy multipliers for this benchmark "
+                "dataset, not true merchant economics."
+            )
 
     st.sidebar.header("2. Asymmetric Cost Controls")
     chargeback_fee = st.sidebar.slider(

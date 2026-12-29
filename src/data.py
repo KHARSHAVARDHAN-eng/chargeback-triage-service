@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterable, Union
 
@@ -121,6 +121,7 @@ ALLOWED_PRE_AUTH_COLUMNS: frozenset[str] = frozenset(
     {
         ID_COLUMN,
         TIMESTAMP_COLUMN,
+        "timestamp",
         *PRE_AUTH_FEATURE_COLUMNS,
         SHIPPING_COST_COLUMN,
         TARGET_COLUMN,
@@ -145,6 +146,8 @@ class DatasetMetadata:
     seed: int | None
     n_rows: int
     fraud_rate: float
+    cost_assumptions_are_proxies: bool = False
+    proxy_cost_labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -199,15 +202,17 @@ def validate_transactions_df(
             f"Post-authorization leakage columns detected and rejected: {leakage_cols}"
         )
 
+    out = df.copy()
+    if TIMESTAMP_COLUMN not in out.columns and "timestamp" in out.columns:
+        out = out.rename(columns={"timestamp": TIMESTAMP_COLUMN})
+
     required_cols: list[str] = [TIMESTAMP_COLUMN, *PRE_AUTH_FEATURE_COLUMNS]
     if require_target:
         required_cols.append(TARGET_COLUMN)
 
-    missing_cols = [col for col in required_cols if col not in df.columns]
+    missing_cols = [col for col in required_cols if col not in out.columns]
     if missing_cols:
         raise SchemaValidationError(f"Missing required columns: {missing_cols}")
-
-    out = df.copy()
 
     # Parse and normalize timestamps (naive UTC-equivalent timestamps for consistent comparison)
     parsed_ts = pd.to_datetime(out[TIMESTAMP_COLUMN], errors="coerce", utc=True)
