@@ -61,6 +61,7 @@ chargeback-triage-service/
 │   ├── src/api.ts       # Typed fetch client wired to FastAPI /health, /metrics, /score, /score/batch
 │   ├── src/csvBatch.ts  # Pre-auth CSV parser & leakage guard for batch scoring preview
 │   ├── tests/           # Zero-bloat esbuild + node:test React SSR & CSV parser test suite
+│   ├── eslint.config.js # Flat ESLint config (TypeScript + React Hooks, zero-warning CI gate)
 │   └── package.json     # Lean Vite + React + TypeScript setup (zero heavy UI framework bloat)
 ├── tests/
 │   └── test_pipeline.py # Pytest suite: schema, leakage, adapters/causality, CLI errors, FastAPI/batch/CORS/SPA, cost math, SHAP
@@ -69,7 +70,7 @@ chargeback-triage-service/
 ├── Dockerfile           # Multi-stage Node 22 + Python 3.11 container serving FastAPI + built frontend/dist
 ├── render.yaml          # Render Blueprint single-container Docker deployment config
 ├── railway.json         # Railway Docker deployment config with /health check
-└── .github/workflows/ci.yml     # Python 3.11 + Node 22 CI: pytest, mypy, flake8, determinism, live API check, frontend tests & build
+└── .github/workflows/ci.yml     # Python 3.11 + Node 22 CI: pytest, mypy, flake8, determinism, live API check, frontend lint/tests/build
 ```
 
 ### Hybrid Data Strategy
@@ -256,7 +257,8 @@ curl -s -X POST http://127.0.0.1:8000/score/batch \
 
 ```bash
 cd frontend
-npm install
+npm ci
+npm run lint
 npm run typecheck
 npm test
 npm run dev
